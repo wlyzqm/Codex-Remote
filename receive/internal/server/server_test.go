@@ -419,6 +419,25 @@ func TestRichMethodsUseStrictPolicyAndThreadAuthorization(t *testing.T) {
 	}
 }
 
+func TestTurnHistoryPageChecksWorkspaceBeforeDispatch(t *testing.T) {
+	handler, backend, token := newTestServer(t)
+	cookie := loginCookie(t, handler, token)
+	denied := doRequest(handler, http.MethodPost, "/api/rpc", `{"method":"thread/turns/list","params":{"threadId":"outside","limit":6}}`, cookie, "")
+	if denied.Code != http.StatusForbidden || !strings.Contains(denied.Body.String(), "thread_not_allowed") {
+		t.Fatalf("unexpected workspace decision: %d %s", denied.Code, denied.Body.String())
+	}
+	backend.mu.Lock()
+	called := containsCall(backend.calls, "thread/turns/list")
+	backend.mu.Unlock()
+	if called {
+		t.Fatal("denied history reached backend")
+	}
+	allowed := doRequest(handler, http.MethodPost, "/api/rpc", `{"method":"thread/turns/list","params":{"threadId":"inside","limit":6}}`, cookie, "")
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("allowed history was not dispatched: %d %s", allowed.Code, allowed.Body.String())
+	}
+}
+
 func containsCall(calls []string, wanted string) bool {
 	for _, call := range calls {
 		if call == wanted {
@@ -1100,5 +1119,19 @@ func TestDecodeJSONRejectsOversizedTrailingWhitespace(t *testing.T) {
 	}
 	if err := decodeJSON(request, &target); err == nil {
 		t.Fatal("oversized JSON body was accepted")
+	}
+}
+
+func TestBackendStatusOnlyClosesPendingHistoryOnRealDisconnect(t *testing.T) {
+	s, _, _ := newTestServerInstance(t, false)
+	s.Observe([]byte(`{"type":"server_request","request":{"key":"fixture","method":"item/tool/requestUserInput","params":{"threadId":"inside"}}}`))
+	s.Observe([]byte(`{"type":"backend_status","status":{"connected":true,"generation":2}}`))
+	s.Observe([]byte(`{"type":"backend_status","reason":"metadata unavailable"}`))
+	if result := s.activity.History[0].Status; result != "pending" {
+		t.Fatalf("connected or unknown status changed the request: %s", result)
+	}
+	s.Observe([]byte(`{"type":"backend_status","status":{"connected":false,"generation":2}}`))
+	if result := s.activity.History[0].Status; result != "disconnected" {
+		t.Fatalf("real disconnect was not reflected: %s", result)
 	}
 }

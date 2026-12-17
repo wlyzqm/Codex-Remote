@@ -772,3 +772,114 @@ func TestReloadDoesNotInterruptActiveTurn(t *testing.T) {
 		t.Fatalf("idle reload failed: %v", err)
 	}
 }
+
+type helloTransport struct {
+	memoryTransport
+	incoming chan []byte
+	stop     chan struct{}
+	once     sync.Once
+	agent    string
+}
+
+func (t *helloTransport) ReadMessage() ([]byte, error) {
+	select {
+	case message := <-t.incoming:
+		return message, nil
+	case <-t.stop:
+		return nil, io.EOF
+	}
+}
+
+func (t *helloTransport) WriteMessage(message []byte) error {
+	if err := t.memoryTransport.WriteMessage(message); err != nil {
+		return err
+	}
+	var envelope rpcEnvelope
+	if json.Unmarshal(message, &envelope) == nil && envelope.Method == "initialize" {
+		result, _ := json.Marshal(map[string]any{
+			"id": envelope.ID, "result": map[string]string{"userAgent": t.agent},
+		})
+		t.incoming <- result
+	}
+	return nil
+}
+
+func (t *helloTransport) Close() error {
+	t.once.Do(func() { close(t.stop) })
+	return t.memoryTransport.Close()
+}
+
+func (t *helloTransport) Kind() string { return "shared-daemon" }
+
+func TestStatusUsesConnectedDaemonHandshakeVersion(t *testing.T) {
+	client, _, _ := newMultiAgentTestClient(1)
+	client.current = nil
+	client.ready = false
+	for _, test := range []struct{ agent, want string }{
+		{"codex_remote_lite/0.178.0 (private-terminal)", "0.178.0"},
+		{"codex_remote_lite/0.180.0-alpha.2+dev (different-terminal)", "0.180.0-alpha.2+dev"},
+		{"codex_remote_lite/not-a-version (private-terminal)", ""},
+		{"", ""},
+	} {
+		transport := &helloTransport{incoming: make(chan []byte, 1), stop: make(chan struct{}), agent: test.agent}
+		if err := client.activate(context.Background(), transport, resolvedBinary{}); err != nil {
+			t.Fatal(err)
+		}
+		current := client.Status()
+		if !current.Connected || current.AppServerVersion != test.want || current.CodexBinary != "" {
+			t.Fatalf("wrong handshake status: %+v", current)
+		}
+		client.disconnect(transport, current.Generation, "test switch")
+		if status := client.Status(); status.Connected || status.AppServerVersion != "" {
+			t.Fatalf("stale status after disconnect: %+v", status)
+		}
+	}
+}
+
+func TestIdleDetachRechecksAtClaim(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		arrived func(*Client)
+	}{
+		{"new RPC", func(c *Client) { c.pending[1] = make(chan rpcReply, 1) }},
+		{"new approval", func(c *Client) { c.requests["test"] = pendingServerRequest{} }},
+		{"new turn", func(c *Client) { c.activeTurns["test"] = struct{}{} }},
+		{"recent activity", func(c *Client) { c.lastActivity = time.Now() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, transport, _ := newMultiAgentTestClient(2)
+			c.cfg.IdleTimeout = time.Minute
+			c.lastActivity = time.Now().Add(-2 * time.Minute)
+			now := time.Now()
+			if !c.isIdleLocked(now) {
+				t.Fatal("fixture must first appear idle")
+			}
+			c.startMu.Lock()
+			c.mu.Lock()
+			test.arrived(c)
+			c.mu.Unlock()
+			disconnected := c.detachLocked(transport, 2, "idle timeout", now)
+			c.startMu.Unlock()
+			if disconnected || !c.Status().Connected {
+				t.Fatal("idle observation dropped fresh work")
+			}
+		})
+	}
+	c, transport, _ := newMultiAgentTestClient(3)
+	c.cfg.IdleTimeout = time.Minute
+	c.lastActivity = time.Now().Add(-2 * time.Minute)
+	if c.detachLocked(transport, 2, "old observation", time.Now()) || !c.Status().Connected {
+		t.Fatal("stale generation disconnected replacement")
+	}
+	if !c.disconnectIdle(time.Now()) || c.Status().Connected {
+		t.Fatal("a truly idle connection should still close")
+	}
+}
+
+func TestUnsentRPCOnReplacedTransportIsClassifiedBeforeWrite(t *testing.T) {
+	c, transport, _ := newMultiAgentTestClient(3)
+	_, _, err := c.callOn(context.Background(), transport, 2, "thread/list", json.RawMessage("{}"))
+	if !errors.Is(err, ErrNotSubmitted) || len(transport.snapshotWrites()) != 0 {
+		t.Fatal("stale transport should reject before any write", err)
+	}
+}

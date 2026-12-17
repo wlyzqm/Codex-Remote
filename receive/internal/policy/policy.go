@@ -16,6 +16,7 @@ var AllowedMethods = map[string]struct{}{
 	"modelProvider/capabilities/read": {},
 	"thread/list":                     {},
 	"thread/read":                     {},
+	"thread/turns/list":               {},
 	"thread/start":                    {},
 	"thread/resume":                   {},
 	"thread/fork":                     {},
@@ -396,6 +397,28 @@ func SanitizeStandardClientParams(method string, raw json.RawMessage) (json.RawM
 		}
 		clean["threadId"] = threadID
 		if err := copyOptionalBool(clean, params, "includeTurns", false); err != nil {
+			return nil, err
+		}
+
+	case "thread/turns/list":
+		if err := rejectUnknownFields(params, fieldSet("threadId", "cursor", "limit", "sortDirection", "itemsView")); err != nil {
+			return nil, err
+		}
+		threadID, err := requiredIdentifier(params, "threadId", 512)
+		if err != nil {
+			return nil, err
+		}
+		clean["threadId"], clean["limit"], clean["sortDirection"], clean["itemsView"] = threadID, 6, "desc", "full"
+		if err := copyOptionalString(clean, params, "cursor", 8192, false); err != nil {
+			return nil, err
+		}
+		if err := copyOptionalInt64(clean, params, "limit", 1, 12, false); err != nil {
+			return nil, err
+		}
+		if err := copyOptionalEnum(clean, params, "sortDirection", false, "desc"); err != nil {
+			return nil, err
+		}
+		if err := copyOptionalEnum(clean, params, "itemsView", false, "full"); err != nil {
 			return nil, err
 		}
 

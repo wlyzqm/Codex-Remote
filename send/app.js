@@ -4,6 +4,8 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const API_TIMEOUT_MS = 60000;
+  const HISTORY_PAGE_TURNS = 6;
+  const PREVIEW_PAGE_TURNS = 3;
   const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
   const SUBAGENT_SOURCE_KINDS = ["subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther"];
   const THEME_STORAGE_KEY = "codex-remote:theme";
@@ -29,12 +31,19 @@
     selectedRefreshBusy: false,
     refreshTimer: null,
     lastListRefresh: 0,
+    lastBackendProbeAt: 0,
     lastSyncAt: 0,
     syncError: false,
     threadListSequence: 0,
     nextCursor: null,
     loadingMore: false,
     timelineLimit: 80,
+    timelineHistory: null,
+    timelineHistoryBusy: false,
+    historyPagingUnsupported: false,
+    historyPagingVerified: false,
+    historyBackendIdentity: null,
+    historyProbeEpoch: 0,
     requestHistory: [],
     draftDB: null,
     selectSequence: 0,
@@ -174,6 +183,8 @@
     $("#refreshThreads").addEventListener("click", () => loadThreads(true));
     $("#threadList").addEventListener("click", handleThreadListClick);
 
+    $("#mobileRequestsButton").addEventListener("click", openRequestsCenter);
+    $("#mobileStopButton").addEventListener("click", interruptTurn);
     $("#threadMenuButton").addEventListener("click", toggleThreadMenu);
     $("#threadMenu").addEventListener("click", (event) => {
       const button = event.target.closest("[data-thread-action]");
@@ -182,6 +193,18 @@
     document.addEventListener("click", (event) => {
       if (!event.target.closest(".thread-actions")) closeThreadMenu();
       if (!event.target.closest(".composer-settings, .mobile-settings-button")) closeComposerSettings();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || $("dialog[open]")) return;
+      if (!$("#threadMenu").hidden) {
+        event.preventDefault();
+        closeThreadMenu();
+        $("#threadMenuButton").focus({ preventScroll: true });
+      } else if ($("#composerForm").classList.contains("settings-open")) {
+        event.preventDefault();
+        closeComposerSettings();
+        $("#composerSettingsButton").focus({ preventScroll: true });
+      }
     });
     $("#renameForm").addEventListener("submit", renameThread);
     $("#goalButton").addEventListener("click", openGoalDialog);
@@ -217,14 +240,20 @@
     $("#newThreadAttachments").addEventListener("click", previewSelectedFile);
     $("#composerForm").addEventListener("submit", sendComposer);
     $("#composerInput").addEventListener("input", () => { resizeComposer(); saveComposerDraft(); });
+    $("#composerAttachButton").addEventListener("click", () => $("#composerFileInput").click());
+    bindComposerViewport();
     $("#composerFileInput").addEventListener("change", (event) => addSelectedFiles(event.target, "composerFiles"));
     $("#newThreadFileInput").addEventListener("change", (event) => addSelectedFiles(event.target, "newThreadFiles"));
     $("#composerAttachments").addEventListener("click", (event) => removeSelectedFile(event, "composerFiles"));
     $("#newThreadAttachments").addEventListener("click", (event) => removeSelectedFile(event, "newThreadFiles"));
-    $("#composerSettingsButton").addEventListener("click", () => {
+    $("#composerSettingsButton").addEventListener("click", (event) => {
       const form = $("#composerForm");
       const open = form.classList.toggle("settings-open");
       $("#composerSettingsButton").setAttribute("aria-expanded", String(open));
+      if (open && event.detail === 0) {
+        $$(".composer-settings :is(select, input):not(:disabled)", form)
+          .find(control => control.getClientRects().length)?.focus({ preventScroll: true });
+      }
     });
     $$('.runtime-range input[type="range"]').forEach((input) => input.addEventListener("input", () => {
       updateRangeOutput(input);
@@ -232,7 +261,7 @@
       if (input.id === "composerServiceTier") state.composerDirty.serviceTier = true;
     }));
     $("#composerInput").addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      if (!event.isComposing && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
         $("#composerForm").requestSubmit();
       }
@@ -340,9 +369,7 @@
     });
 
     window.addEventListener("online", reconnectNow);
-    window.addEventListener("popstate", () => {
-      if ($("#imageViewerDialog").open) closeImageViewer(true);
-    });
+    window.addEventListener("popstate", restoreThreadRoute);
     window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
       if (state.theme === "system") setThemePreference("system", false);
     });
@@ -416,6 +443,75 @@
     return payload && Object.prototype.hasOwnProperty.call(payload, "result") ? payload.result : payload;
   }
 
+  function historyPagingNotSupported(error) {
+    const code = error?.payload?.error?.code;
+    // Do not turn a permission failure, timeout or broken response into a
+    // full-history download. Only known old receiver/host errors fall back.
+    return (error?.status === 403 && code === "method_not_allowed")
+      || (error?.status === 422 && Number(code) === -32601);
+  }
+
+  async function readTurnPage(threadId, { cursor, limit = HISTORY_PAGE_TURNS } = {}) {
+    const page = await rpc("thread/turns/list", {
+      threadId, limit, sortDirection: "desc", itemsView: "full", ...(cursor ? { cursor } : {}),
+    });
+    if (!Array.isArray(page?.data) ||
+        page.data.some((turn) => typeof turn?.id !== "string" || !turn.id || !Array.isArray(turn.items)) ||
+        !(page.nextCursor == null || typeof page.nextCursor === "string")) {
+      throw new Error("Codex 返回了无法读取的历史分页");
+    }
+    // The server orders newest first; the transcript always reads oldest first.
+    const turns = [...new Map([...page.data].reverse().map(turn => [turn.id, turn])).values()];
+    return { turns, nextCursor: page.nextCursor || null };
+  }
+
+  async function readThreadWindow(threadId, limit = HISTORY_PAGE_TURNS) {
+    const epoch = state.historyProbeEpoch;
+    if (!state.historyPagingUnsupported) {
+      try {
+        const [metadata, result] = await Promise.all([
+          rpc("thread/read", { threadId, includeTurns: false }),
+          readTurnPage(threadId, { limit }).then(page => ({ page }), error => ({ error })),
+        ]);
+        if (result.error) throw result.error;
+        const { page } = result;
+        const thread = metadata?.thread || metadata;
+        if (thread?.id !== threadId) throw new Error("Codex 返回的会话与请求不匹配");
+        if (epoch === state.historyProbeEpoch) state.historyPagingVerified = true;
+        return { thread: { ...thread, turns: page.turns }, history: { threadId, nextCursor: page.nextCursor } };
+      } catch (error) {
+        if (!historyPagingNotSupported(error)) throw error;
+        if (epoch === state.historyProbeEpoch) {
+          state.historyPagingUnsupported = true;
+          state.historyPagingVerified = false;
+        }
+      }
+    }
+    const result = await rpc("thread/read", { threadId, includeTurns: true });
+    return { thread: result?.thread || result, history: null };
+  }
+
+  function mergeThreadWindow(previous, previousHistory, latest, latestHistory) {
+    if (!previousHistory || !latestHistory || previousHistory.threadId !== latestHistory.threadId) {
+      return { thread: mergeLiveThreadSnapshot(previous, latest), history: latestHistory };
+    }
+    const known = previous?.turns || [];
+    if (!latest.turns.length) {
+      // Persisted history may briefly lag an active session. Do not replace an
+      // already rendered timeline with an empty head page.
+      return { thread: { ...latest, turns: known }, history: known.length ? previousHistory : latestHistory };
+    }
+    const freshIds = new Set(latest.turns.map(turn => turn.id));
+    const overlap = known.findIndex(turn => freshIds.has(turn.id));
+    // When returning after more than a window of work, restart from the new
+    // head cursor. Keeping the disconnected old window would hide a gap.
+    if (overlap < 0) {
+      return { thread: latest, history: latestHistory };
+    }
+    const recent = mergeLiveThreadSnapshot({ ...previous, turns: known.slice(overlap) }, latest);
+    return { thread: { ...recent, turns: [...known.slice(0, overlap), ...recent.turns] }, history: previousHistory };
+  }
+
   async function handleLogin(event) {
     event.preventDefault();
     const passwordInput = $("#passwordInput");
@@ -427,7 +523,7 @@
     try {
       await request("/api/login", { method: "POST", body: JSON.stringify({ password }) });
       passwordInput.value = "";
-      location.replace(location.pathname);
+      location.reload();
     } catch (error) {
       $("#loginError").textContent = readableError(error);
       $("#loginError").hidden = false;
@@ -481,8 +577,7 @@
     if (failed.length) toast(`有 ${failed.length} 项初始数据暂未加载`, "warning");
     syncWorkspaceDirectories(false).catch(() => {});
     if (readSubmission("new")) toast("有一次任务创建待确认，可从“新建”继续核对", "warning", 7000);
-    const linkedThreadId = new URLSearchParams(location.hash.slice(1)).get("thread");
-    if (linkedThreadId) selectThread(linkedThreadId, { silent: true });
+    restoreThreadRoute();
   }
 
   function showLogin(message = "") {
@@ -748,35 +843,39 @@
       state.agentTrail = [];
       closeAgentPreview(false);
     }
+    const mobile = isMobileThreadLayout();
+    if (mobile && !options.silent) recordMobileThreadRoute(threadId);
     const sequence = ++state.selectSequence;
     state.selectedId = threadId;
     state.timelineLimit = 80;
+    state.timelineInteractionUntil = 0;
+    state.timelineHistory = null;
+    state.timelineHistoryBusy = false;
     state.projectFileSelection.clear();
     restoreComposerDraft(threadId);
     state.lastSyncAt = 0;
     state.syncError = false;
     state.selectedThread = state.threads.find((thread) => thread.id === threadId) || state.subagents.get(threadId)?.thread || null;
-    if (state.selectedThread?.cwd) state.selectedProject = pathText(state.selectedThread.cwd);
+    if (!mobile && state.selectedThread?.cwd) state.selectedProject = pathText(state.selectedThread.cwd);
     state.selectedRuntime = null;
     state.selectedGoal = null;
     state.activeTurnId = null;
     state.composerSettingsThreadId = null;
     renderThreadList();
     renderThreadDetail(true);
-    if (window.matchMedia("(max-width: 720px)").matches) {
-      $("#appView").classList.add("mobile-detail");
-    }
+    if (mobile) $("#appView").classList.add("mobile-detail");
     try {
       const [threadResult, goalResult] = await Promise.all([
-        rpc("thread/read", { threadId, includeTurns: true }),
+        readThreadWindow(threadId),
         rpc("thread/goal/get", { threadId }).catch(() => null),
       ]);
       if (sequence !== state.selectSequence) return;
       state.lastSyncAt = Date.now();
       state.syncError = false;
       updateConnectivity();
-      state.selectedThread = mergeLiveThreadSnapshot(state.selectedThread, threadResult?.thread || threadResult);
-      if (state.selectedThread?.cwd) state.selectedProject = pathText(state.selectedThread.cwd);
+      state.selectedThread = mergeLiveThreadSnapshot(state.selectedThread, threadResult.thread);
+      state.timelineHistory = threadResult.history;
+      if (!mobile && state.selectedThread?.cwd) state.selectedProject = pathText(state.selectedThread.cwd);
       state.selectedRuntime = state.selectedThread?.runtime || {};
       state.selectedGoal = goalResult?.goal ?? goalResult ?? null;
       state.activeTurnId = findActiveTurn(state.selectedThread)?.id || null;
@@ -788,7 +887,7 @@
       renderThreadDetail(false);
       scheduleTimelineRender(true);
       loadSubagents(currentAgentRootId(), false).catch(() => {});
-      if (!options.silent) history.replaceState({ threadId }, "", `#thread=${encodeURIComponent(threadId)}`);
+      if (!mobile && !options.silent) history.replaceState({ threadId }, "", threadRouteHash(threadId));
     } catch (error) {
       if (sequence !== state.selectSequence) return;
       $("#timeline").innerHTML = `<div class="timeline-empty">${escapeHtml(readableError(error))}</div>`;
@@ -800,17 +899,19 @@
     const threadId = state.selectedId;
     const mobileListVisible = window.matchMedia("(max-width: 720px)").matches && !$("#appView").classList.contains("mobile-detail");
     if (!state.authenticated || !threadId || document.hidden || mobileListVisible || state.selectedRefreshBusy) return;
+    const sequence = state.selectSequence;
     state.selectedRefreshBusy = true;
     try {
-      const result = await rpc("thread/read", { threadId, includeTurns: true });
-      if (state.selectedId !== threadId) return;
-      const latest = result?.thread || result;
+      const { thread: latest, history } = await readThreadWindow(threadId);
+      if (state.selectedId !== threadId || state.selectSequence !== sequence) return;
       if (!latest) return;
       state.lastSyncAt = Date.now();
       state.syncError = false;
       updateConnectivity();
-      const merged = mergeLiveThreadSnapshot(state.selectedThread, latest);
-      if (!force && threadProgressKey(merged) === threadProgressKey(state.selectedThread)) return;
+      const { thread: merged, history: mergedHistory } = mergeThreadWindow(state.selectedThread, state.timelineHistory, latest, history);
+      const headChanged = mergedHistory !== state.timelineHistory;
+      state.timelineHistory = mergedHistory;
+      if (!force && !headChanged && threadProgressKey(merged) === threadProgressKey(state.selectedThread)) return;
       const previousRuntime = JSON.stringify(state.selectedRuntime || {});
       state.selectedThread = merged;
       state.selectedRuntime = state.selectedThread.runtime || state.selectedRuntime || {};
@@ -826,7 +927,7 @@
       renderThreadDetail(false);
       scheduleTimelineRender(false);
     } catch (error) {
-      if (state.selectedId === threadId) {
+      if (state.selectedId === threadId && state.selectSequence === sequence) {
         state.syncError = true;
         updateConnectivity();
       }
@@ -846,6 +947,8 @@
       await Promise.allSettled([
         refreshSelectedThread(),
         Date.now() - state.lastListRefresh >= 15000 ? loadThreads(false) : Promise.resolve(),
+        // Restricted accounts may not receive workstation-wide status events.
+        Date.now() - state.lastBackendProbeAt >= 30000 ? refreshStatus() : Promise.resolve(),
       ]);
       scheduleStateRefresh();
     }, state.activeTurnId ? 3000 : 10000);
@@ -909,8 +1012,6 @@
     $("#threadDetail").hidden = false;
     const thread = state.selectedThread || { id: state.selectedId, name: "正在读取会话…", turns: [] };
     const status = statusType(thread.status);
-    $("#threadStatusDot").className = `status-dot ${status}`;
-    $("#threadStatusLabel").textContent = statusLabel(status, thread.status);
     $("#threadModelLabel").textContent = runtimeModel(thread);
     const selectedAgent = state.subagents.get(state.selectedId);
     const inChild = Boolean(state.selectedId && currentAgentRootId() && state.selectedId !== currentAgentRootId());
@@ -1015,9 +1116,9 @@
     const sequence = ++state.agentPreviewSequence;
     renderSubagentPanel();
     try {
-      const result = await rpc("thread/read", { threadId, includeTurns: true });
+      const result = await readThreadWindow(threadId, PREVIEW_PAGE_TURNS);
       if (sequence !== state.agentPreviewSequence || threadId !== state.agentPreviewId) return;
-      state.agentPreviewThread = result?.thread || result;
+      state.agentPreviewThread = result.thread;
       mergeSubagentThread(state.agentPreviewThread, state.subagents.get(threadId)?.parentId || currentAgentRootId(), currentAgentRootId());
       renderSubagentPanel();
     } catch (error) {
@@ -1510,12 +1611,14 @@
     const container = $("#timeline");
     const previousScrollTop = container.scrollTop;
     const openDetails = new Set($$("details.item[open][data-item-id]", container).map((details) => details.dataset.itemId));
+    const openDiffs = new Set($$("details[open][data-review-diff]", container).map((details) => details.dataset.reviewDiff));
     const userInteracting = openDetails.size > 0 || Date.now() < state.timelineInteractionUntil;
     const nearBottom = !userInteracting && (forceBottom || container.scrollHeight - container.scrollTop - container.clientHeight < 130);
     const turns = state.selectedId !== currentAgentRootId()
       ? visibleChildTurns(state.selectedThread, agentParentThread(state.selectedId))
       : Array.isArray(state.selectedThread?.turns) ? state.selectedThread.turns : [];
-    if (!turns.length) {
+    const hasOlderPage = Boolean(state.timelineHistory?.nextCursor);
+    if (!turns.length && !hasOlderPage) {
       container.innerHTML = '<div class="timeline-empty">此会话还没有消息。可以从下方发送第一条指令。</div>';
       return;
     }
@@ -1529,8 +1632,13 @@
       skip = 0;
       return renderTurn(sliced, index);
     }).join("");
-    container.innerHTML = `<div class="timeline-inner">${hiddenItems ? `<button type="button" class="secondary-button load-older" data-load-older>加载更早消息 · 还有 ${hiddenItems} 项</button>` : ""}${visible}</div>`;
+    const olderLabel = state.timelineHistoryBusy ? "正在加载…" : hiddenItems ? `加载更早消息 · 已加载 ${hiddenItems} 项` : "加载更早消息";
+    const older = hiddenItems || hasOlderPage
+      ? `<button type="button" class="secondary-button load-older" data-load-older="${hiddenItems ? "local" : "remote"}" ${state.timelineHistoryBusy ? "disabled aria-busy=true" : ""}>${olderLabel}</button>`
+      : "";
+    container.innerHTML = `<div class="timeline-inner">${older}${visible}</div>`;
     $$("details.item[data-item-id]", container).forEach((details) => { details.open = openDetails.has(details.dataset.itemId); });
+    $$("details[data-review-diff]", container).forEach((details) => { details.open = openDiffs.has(details.dataset.reviewDiff); });
     requestAnimationFrame(() => {
       $$('[data-artifact-image], [data-message-image]', container).forEach((image) => {
         if (image.complete && image.naturalWidth === 0) handleArtifactError({ target: image });
@@ -1621,8 +1729,8 @@
     }
     if (item.type === "commandExecution") return renderCommandItem(item);
     if (item.type === "fileChange") {
-      const changes = (item.changes || []).map((change) => `<details class="file-change"><summary><span class="file-change-kind">${escapeHtml(changeKindLabel(change.kind))}</span><button class="file-change-path" type="button" data-project-path="${escapeHtml(change.path || "")}">${escapeHtml(change.path || "未知文件")}</button></summary>${change.diff ? `<pre class="patch-text">${escapeHtml(change.diff)}</pre>` : ""}</details>`).join("");
-      return executionDetails(`编辑文件 · ${(item.changes || []).length} 项`, `<div class="file-list">${changes || '<div class="command-text">正在生成补丁…</div>'}</div>`, { icon: "i-edit", status: item.status, id: item.id });
+      const changes = collectReviewChanges([item]);
+      return executionDetails(`编辑文件 · ${changes.length} 项`, renderReviewFiles(changes, item.id) || '<div class="command-text">正在生成补丁…</div>', { icon: "i-edit", status: item.status, id: item.id });
     }
     if (item.type === "mcpToolCall" || item.type === "dynamicToolCall") {
       const name = item.type === "mcpToolCall" ? `${item.server || "MCP"} / ${item.tool || "tool"}` : `${item.namespace ? `${item.namespace} / ` : ""}${item.tool || "tool"}`;
@@ -1663,8 +1771,128 @@
     return executionDetails(title, body, { icon: "i-status", status: ["inprogress", "running"].includes(status) ? "进行中" : item.exitCode > 0 ? `EXIT ${item.exitCode}` : "", classes: "command-item", id: item.id });
   }
 
+  function collectReviewChanges(items) {
+    const byPath = new Map();
+    for (const item of items) {
+      if (item?.type !== "fileChange" || !Array.isArray(item.changes)) continue;
+      for (const change of item.changes) {
+        if (typeof change?.path !== "string" || !change.path) continue;
+        const entry = byPath.get(change.path) || { path: change.path, kind: changeKindLabel(change.kind), patches: [], canOpen: true };
+        if (typeof change.diff === "string" && change.diff && !entry.patches.includes(change.diff)) entry.patches.push(change.diff);
+        byPath.set(change.path, entry);
+      }
+    }
+    return [...byPath.values()];
+  }
+
+  function splitReviewDiff(patch) {
+    if (typeof patch !== "string" || !patch || patch.length > 300000) return [];
+    const diff = patch.replace(/\r\n/g, "\n");
+    const headers = [...diff.matchAll(/^diff --git [^\n]+/gm)];
+    if (!headers.length || headers.length > 100 || diff.slice(0, headers[0].index).trim()) return [];
+    const files = [];
+    for (const [i, header] of headers.entries()) {
+      const section = diff.slice(header.index, headers[i + 1]?.index);
+      const firstHunk = section.search(/^@@ /m);
+      const metadata = section.slice(0, firstHunk < 0 ? undefined : firstHunk);
+      const before = metadata.match(/^--- ([^\n]+)/m)?.[1];
+      const after = metadata.match(/^\+\+\+ ([^\n]+)/m)?.[1];
+      const renamed = metadata.match(/^rename to ([^\n]+)/m)?.[1] || metadata.match(/^copy to ([^\n]+)/m)?.[1];
+      // Git usually supplies +++/--- names, but binary and mode-only patches have only a diff header.
+      const raw = renamed || (after === "/dev/null" ? before : after) || header[0].match(/ (b\/.+|"b\/.+")$/)?.[1];
+      if (!raw) return [];
+      let path = raw.replace(/\t.*$/, "");
+      if (path.startsWith('"')) {
+        try { path = JSON.parse(path); } catch { path = path.slice(1, -1); }
+      }
+      if (!renamed) path = path.replace(/^[ab]\//, "");
+      const kind = (before === "/dev/null" || /^new file mode /m.test(metadata)) ? "ADD"
+        : (after === "/dev/null" || /^deleted file mode /m.test(metadata)) ? "DELETE" : renamed ? "MOVE" : "UPDATE";
+      files.push({ path, kind, patches: [section], canOpen: false });
+    }
+    return files;
+  }
+
+  function renderReviewPatch(patch, budget = { lines: 1100 }) {
+    if (!patch || patch.length > 60000) return { html: plainReviewPatch(patch), additions: 0, deletions: 0, structured: false };
+    const lines = patch.replace(/\r\n/g, "\n").split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    if (lines.length > Math.min(450, budget.lines) || !lines.some((line) => /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line))) {
+      return { html: plainReviewPatch(patch), additions: 0, deletions: 0, structured: false };
+    }
+    budget.lines -= lines.length;
+    let oldLeft = 0, newLeft = 0, additions = 0, deletions = 0;
+    const html = lines.map((line) => {
+      const hunk = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+      let type = "meta";
+      if (hunk) {
+        oldLeft = Number(hunk[1] ?? 1);
+        newLeft = Number(hunk[2] ?? 1);
+        type = "hunk";
+      } else if (newLeft > 0 && line.startsWith("+")) {
+        newLeft -= 1;
+        additions += 1;
+        type = "added";
+      } else if (oldLeft > 0 && line.startsWith("-")) {
+        oldLeft -= 1;
+        deletions += 1;
+        type = "removed";
+      } else if (oldLeft > 0 && newLeft > 0 && line.startsWith(" ")) {
+        oldLeft -= 1;
+        newLeft -= 1;
+        type = "context";
+      }
+      return '<span class="review-diff-line is-' + type + '">' + (escapeHtml(line) || " ") + '</span>';
+    }).join("\n");
+    return { html: '<pre class="patch-text review-diff-lines"><code>' + html + '</code></pre>', additions, deletions, structured: true };
+  }
+
+  function plainReviewPatch(patch) {
+    return `<pre class="patch-text review-diff-plain">${escapeHtml(patch || "暂未产生差异")}</pre>`;
+  }
+
+  function renderReviewFiles(files, scope = "", inResults = false) {
+    if (!files.length) return "";
+    const budget = { lines: 1100 };
+    return `<div class="review-diff-files">${files.map((file, index) => {
+      const patches = file.patches.map((patch) => renderReviewPatch(patch, budget));
+      const countsComplete = patches.every((patch) => patch.structured);
+      const additions = countsComplete ? patches.reduce((total, patch) => total + patch.additions, 0) : 0;
+      const deletions = countsComplete ? patches.reduce((total, patch) => total + patch.deletions, 0) : 0;
+      const openButton = file.canOpen ? `<button type="button" class="result-path review-source-button" ${inResults ? "data-result-path" : "data-project-path"}="${escapeHtml(file.openPath || file.path)}">打开文件</button>` : "";
+      const pathParts = file.path.split(/[\\/]/);
+      const basename = pathParts.pop() || file.path;
+      const directory = pathParts.join("/");
+      const kind = { ADD: "新增", DELETE: "删除", MOVE: "移动", UPDATE: "修改" }[file.kind] || file.kind;
+      return `<details class="review-diff-file" data-review-diff="${escapeHtml(JSON.stringify([scope, file.path, index]))}">
+        <summary><span class="review-diff-path" title="${escapeHtml(file.path)}"><strong>${escapeHtml(basename)}</strong>${directory ? `<small>${escapeHtml(directory)}/</small>` : ""}</span><span class="review-diff-stat">${additions ? `<span class="is-added">+${additions}</span>` : ""}${deletions ? `<span class="is-removed">−${deletions}</span>` : ""}<span>${escapeHtml(kind)}</span></span></summary>
+        ${openButton}${patches.length ? patches.map((patch, patchIndex) => `${patches.length > 1 ? `<div class="review-diff-patch-label">编辑 ${patchIndex + 1}</div>` : ""}${patch.html}`).join("") : '<p class="review-diff-empty">本次编辑未提供行级差异。</p>'}
+      </details>`;
+    }).join("")}</div>`;
+  }
+
   function renderTurnDiff(item) {
-    return executionDetails("更新了工作区差异", `<pre class="patch-text">${escapeHtml(item.diff || "暂未产生差异")}</pre>`, { icon: "i-edit", classes: "diff-item", id: item.id });
+    const files = splitReviewDiff(item.diff);
+    return executionDetails("更新了工作区差异", renderReviewFiles(files, item.id) || plainReviewPatch(item.diff), { icon: "i-edit", classes: "diff-item", id: item.id });
+  }
+
+  function renderResultsChanges(items, cwd) {
+    const typed = collectReviewChanges(items);
+    // turn/diff/updated is a cumulative snapshot; do not replay older copies.
+    const diff = items.findLast((item) => item.type === "turnDiff" && item.diff)?.diff;
+    const parsed = splitReviewDiff(diff);
+    // An aggregated file path is only a label; links require an existing typed path.
+    const root = typeof cwd === "string" && cwd ? cwd.replace(/\/+$/, "") + "/" : "";
+    const covered = new Set();
+    const aggregateFiles = parsed.map((file) => {
+      const entries = typed.filter((entry) => entry.path === file.path || (root && entry.path === root + file.path));
+      if (entries.length !== 1) return file;
+      covered.add(entries[0].path);
+      return { ...file, canOpen: true, openPath: entries[0].path };
+    });
+    const files = [...aggregateFiles, ...typed.filter((file) => !covered.has(file.path))];
+    if (!files.length && !diff) return "";
+    return `<section class="review-results-changes"><h3>变更文件${files.length ? ` · ${files.length}` : ""}</h3>${renderReviewFiles(files, "", true)}${diff && !parsed.length ? `<details><summary>本轮原始差异</summary>${plainReviewPatch(diff)}</details>` : ""}</section>`;
   }
 
   function artifactUrl(path) {
@@ -1826,16 +2054,65 @@
     return ids.map((threadId) => `<button class="agent-thread-link" type="button" data-open-agent-thread="${escapeHtml(threadId)}" title="打开子代理线程 ${escapeHtml(threadId)}">${escapeHtml(compactId(threadId))}<svg><use href="#i-chevron"/></svg></button>`).join("");
   }
 
+  async function loadOlderHistory(button) {
+    if (state.timelineHistoryBusy) return;
+    const threadId = state.selectedId;
+    const sequence = state.selectSequence;
+    const history = state.timelineHistory;
+    const container = $("#timeline");
+    const stillSelected = () => state.selectedId === threadId && state.selectSequence === sequence;
+    let count = 80;
+    let updated = false;
+    try {
+      if (button.dataset.loadOlder === "remote") {
+        const cursor = history?.nextCursor;
+        if (!cursor || history.threadId !== threadId) return;
+        state.timelineHistoryBusy = true;
+        button.disabled = true;
+        button.setAttribute("aria-busy", "true");
+        button.textContent = "正在加载…";
+        const page = await readTurnPage(threadId, { cursor });
+        if (!stillSelected() || state.timelineHistory !== history || !state.selectedThread) return;
+        const present = new Set((state.selectedThread.turns || []).map(turn => turn.id));
+        const earlier = page.turns.filter(turn => !present.has(turn.id));
+        const nextCursor = page.nextCursor === cursor ? null : page.nextCursor;
+        state.timelineHistory = { threadId, nextCursor };
+        state.selectedThread = { ...state.selectedThread, turns: [...earlier, ...(state.selectedThread.turns || [])] };
+        count = Math.min(80, earlier.reduce((sum, turn) => sum + turn.items.length, 0));
+      }
+      updated = true;
+    } catch (error) {
+      if (stillSelected()) toast(`更早历史未加载：${readableError(error)}`, "warning");
+    } finally {
+      if (stillSelected()) {
+        state.timelineHistoryBusy = false;
+        if (updated || button.dataset.loadOlder === "remote") {
+          const height = container.scrollHeight, top = container.scrollTop;
+          const viewportTop = container.getBoundingClientRect().top;
+          const anchor = updated && button.dataset.loadOlder === "remote"
+            ? $$("[data-turn-id]", container).find(turn => turn.getBoundingClientRect().bottom > viewportTop)
+            : null;
+          const anchorTop = anchor?.getBoundingClientRect().top;
+          if (updated) state.timelineLimit += count;
+          state.timelineInteractionUntil = Date.now() + 1000;
+          renderTimeline(false);
+          if (updated) {
+            const restored = anchor && $$("[data-turn-id]", container).find(turn => turn.dataset.turnId === anchor.dataset.turnId);
+            const nextTop = restored
+              ? container.scrollTop + restored.getBoundingClientRect().top - anchorTop
+              : top + container.scrollHeight - height;
+            container.scrollTo({ top: Math.max(0, nextTop), behavior: "instant" });
+          }
+          updateJumpLatest();
+        }
+      }
+    }
+  }
+
   function handleTimelineClick(event) {
     if (openClickedImage(event)) return;
-    if (event.target.closest("[data-load-older]")) {
-      const container = $("#timeline"), height = container.scrollHeight, top = container.scrollTop;
-      state.timelineLimit += 80;
-      state.timelineInteractionUntil = Date.now() + 1000;
-      renderTimeline(false);
-      requestAnimationFrame(() => { container.scrollTop = top + container.scrollHeight - height; });
-      return;
-    }
+    const older = event.target.closest("[data-load-older]");
+    if (older) { loadOlderHistory(older); return; }
     if (event.target.closest("details > summary")) state.timelineInteractionUntil = Date.now() + 5000;
     const open = event.target.closest("[data-open-agent-thread]");
     if (open) {
@@ -1879,10 +2156,21 @@
     const active = Boolean(state.activeTurnId);
     const sending = state.sendingThreads.has(state.selectedId);
     const pending = readSubmission(state.selectedId);
-    $("#interruptMenuButton").hidden = !active;
+    const canInterrupt = active && canUse("chat");
+    $("#interruptMenuButton").hidden = !canInterrupt;
+    $("#mobileStopButton").hidden = !canInterrupt;
+    if (state.selectedThread) {
+      const rawStatus = state.selectedThread.status;
+      const status = active && ["idle", "notLoaded"].includes(statusType(rawStatus)) ? "active" : statusType(rawStatus);
+      $("#threadStatusDot").className = `status-dot ${status}`;
+      $("#threadStatusLabel").textContent = statusLabel(status, rawStatus);
+    }
+    $("#composerAttachButton").disabled = !canUse("chat");
     $("#sendButton").disabled = sending || !canUse("chat");
     $("#sendButton").setAttribute("aria-busy", String(sending));
-    $("#sendLabel").textContent = sending ? "发送中…" : pending ? "核对发送" : active ? "发送引导" : "发送";
+    $("#sendLabel").textContent = sending ? "发送中…" : pending ? "核对发送" : active ? "引导当前轮次" : "发送";
+    $("#sendButton").setAttribute("aria-label", sending ? "发送中" : pending ? "核对上次发送" : active ? "向当前轮次发送引导" : "发送指令");
+    $("#composerInput").placeholder = active ? "补充当前轮次的指令…" : "输入下一步指令…";
     $("#composerHint").textContent = !canUse("chat") ? "当前账户仅可查看会话" : pending ? "核对上次提交，当前草稿不会被重新发送" : state.composerFiles.length ? "草稿与附件按任务保存" : active ? "追加指令给当前任务 · Ctrl + Enter 发送" : "草稿按任务保存 · Ctrl + Enter 发送";
     $("#composerModel").disabled = active || state.models.length === 1;
     $("#composerEffort").disabled = active || reasoningEffortEntries(selectedComposerModel()).length < 2;
@@ -2053,18 +2341,57 @@
   }
 
   async function interruptTurn() {
-    if (!state.selectedId || !state.activeTurnId) return;
+    const threadId = state.selectedId;
     const turnId = state.activeTurnId;
     const button = $("#interruptMenuButton");
+    const mobile = $("#mobileStopButton");
+    if (!threadId || !turnId || !canUse("chat") || button.disabled) return;
     setBusy(button, true, "中断中…");
+    mobile.disabled = true;
+    mobile.setAttribute("aria-busy", "true");
     try {
-      await rpc("turn/interrupt", { threadId: state.selectedId, turnId });
+      await rpc("turn/interrupt", { threadId, turnId });
       toast("已发送中断请求", "success");
     } catch (error) {
       toast(readableError(error), "error");
     } finally {
       setBusy(button, false);
+      mobile.disabled = false;
+      mobile.removeAttribute("aria-busy");
     }
+  }
+
+  function bindComposerViewport() {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const mobile = window.matchMedia("(max-width: 720px)");
+    const textarea = $("#composerInput");
+    const timeline = $("#timeline");
+    const style = document.documentElement.style;
+    let frame = 0;
+    let appliedHeight = 0;
+    function reconcile() {
+      frame = 0;
+      // Chromium can resize the layout viewport itself. On browsers that
+      // resize only the visual viewport, constrain this workspace while typing.
+      // Ignore pinch zoom and leave other dialogs' viewport behavior unchanged.
+      const height = mobile.matches && document.activeElement === textarea &&
+        Math.abs(viewport.scale - 1) < 0.02 && window.innerHeight - viewport.height > 48
+        ? Math.floor(viewport.height) : 0;
+      if (height === appliedHeight) return;
+      const following = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 80;
+      appliedHeight = height;
+      if (height) style.setProperty("--composer-viewport-height", `${height}px`);
+      else style.removeProperty("--composer-viewport-height");
+      if (following) scrollTimelineToEnd();
+    }
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(reconcile);
+    }
+    viewport.addEventListener("resize", schedule);
+    window.addEventListener("resize", schedule);
+    textarea.addEventListener("focus", schedule);
+    textarea.addEventListener("blur", schedule);
   }
 
   function resizeComposer() {
@@ -2664,10 +2991,14 @@
     return html + plain(source.slice(last));
   }
 
-  function toggleThreadMenu() {
+  function toggleThreadMenu(event) {
     const menu = $("#threadMenu");
     menu.hidden = !menu.hidden;
     $("#threadMenuButton").setAttribute("aria-expanded", String(!menu.hidden));
+    if (!menu.hidden && event?.detail === 0) {
+      $$("button:not([hidden]):not(:disabled)", menu)
+        .find(button => button.getClientRects().length)?.focus({ preventScroll: true });
+    }
   }
 
   function closeThreadMenu() {
@@ -2948,6 +3279,10 @@
       element.textContent = count > 99 ? "99+" : String(count);
       element.hidden = count === 0;
     }
+    const mobile = $("#mobileRequestsButton");
+    mobile.hidden = count === 0;
+    mobile.setAttribute("aria-label", `待处理请求：${count} 项`);
+    $("#mobileRequestCount").textContent = count > 99 ? "99+" : String(count);
     $("#requestsTitleCount").textContent = String(count);
   }
 
@@ -2955,7 +3290,7 @@
     const list = $("#requestsList");
     renderRequestHistory();
     if (!state.pendingRequests.size) {
-      list.innerHTML = '<div class="requests-empty"><span class="eyebrow">QUEUE CLEAR</span><p>当前没有等待处理的请求</p></div>';
+      list.innerHTML = '<div class="requests-empty"><p>当前没有等待处理的请求</p></div>';
       return;
     }
     list.innerHTML = [...state.pendingRequests.values()].map((entry) => {
@@ -3266,9 +3601,38 @@
     }
   }
 
+  function trackHistoryBackend(status, instanceId) {
+    if (!status?.connected || !Number.isSafeInteger(status.generation) || status.generation < 1) return;
+    const previous = state.historyBackendIdentity;
+    const instance = String(instanceId || previous?.instance || "");
+    // A delayed status message for a prior generation is not an upgrade.
+    if (previous && instance === previous.instance && status.generation < previous.generation) return;
+    if (previous && (status.generation !== previous.generation ||
+        (previous.instance && instance && previous.instance !== instance))) {
+      state.historyProbeEpoch++;
+      state.historyPagingUnsupported = false;
+      state.historyPagingVerified = false;
+    }
+    state.historyBackendIdentity = { generation: status.generation, instance };
+  }
+
+  function updateStreamBackendStatus(event) {
+    const { type, reason, status, ...legacy } = event;
+    const backend = status && typeof status === "object" && !Array.isArray(status) ? status : legacy;
+    if (typeof backend.connected !== "boolean") return;
+    const previous = state.historyBackendIdentity;
+    const instance = state.eventInstanceId || state.backendStatus?.eventInstanceId;
+    if (previous && previous.instance === instance &&
+        Number.isSafeInteger(backend.generation) && backend.generation < previous.generation) return;
+    trackHistoryBackend(backend, instance);
+    state.backendStatus = { ...state.backendStatus, backend };
+  }
+
   async function refreshStatus() {
+    state.lastBackendProbeAt = Date.now();
     try {
       state.backendStatus = await request("/api/status");
+      trackHistoryBackend(state.backendStatus?.backend, state.backendStatus?.eventInstanceId);
       state.workspaceMode = state.backendStatus?.workspaceMode || (state.backendStatus?.allowedRoots?.length ? "restricted" : "unrestricted");
       state.workspaceRoots = Array.isArray(state.backendStatus?.allowedRoots) ? state.backendStatus.allowedRoots : [];
       applyWorkspaceScope();
@@ -3321,14 +3685,15 @@
   }
 
 
-  const CLIENT_VERSION = "0.8.1";
+  const CLIENT_VERSION = "0.8.2";
 
   function diagnosticText() {
     const backend = state.backendStatus?.backend || state.backendStatus || {};
     return [`客户端 ${CLIENT_VERSION} · 工作站 ${state.backendStatus?.receiverVersion || "未知"}`,
       `网络 ${navigator.onLine ? "在线" : "离线"} · 实时连接 ${state.sseConnected ? "已连接" : "重连中"}`,
       `最近同步 ${state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : "尚未同步"}`,
-      `Codex ${backend.transport || "未连接"} · ${backend.connected ? "就绪" : "等待连接"}`,
+      `Codex app-server ${backend.connected ? backend.appServerVersion || "版本未知" : "未连接"} · ${backend.transport || "等待连接"}`,
+      `历史加载 ${backend.connected ? (state.historyPagingUnsupported ? "完整读取（旧版兼容）" : state.historyPagingVerified ? "按轮次分页" : "尚未探测") : "等待连接"}`,
       `待处理请求 ${state.pendingRequests.size} · ${window.isSecureContext ? "安全连接" : "普通 HTTP"}`,
       navigator.userAgent].join("\n");
   }
@@ -3353,9 +3718,7 @@
     const commands = items.filter(item => item.type === "commandExecution");
     const failed = commands.filter(item => typeof item.exitCode === "number" && item.exitCode !== 0);
     const completed = commands.filter(item => item.exitCode === 0);
-    const paths = [...new Set(items.filter(item => item.type === "fileChange").flatMap(item => (item.changes || []).map(change => change.path)).filter(Boolean))];
-    const diff = items.filter(item => item.type === "turnDiff").map(item => item.diff || "").join("\n");
-    $("#resultsBody").innerHTML = `<p class="result-state">${escapeHtml(turnStatusLabel(turn?.status || "inProgress"))} · ${completed.length} 条命令成功${failed.length ? ` · ${failed.length} 条失败` : ""}</p><div class="markdown-body">${markdownHtml(answer)}</div>${paths.length ? `<h3>变更文件 · ${paths.length}</h3>${paths.map(path => `<button type="button" class="result-path" data-result-path="${escapeHtml(path)}">${escapeHtml(path)}</button>`).join("")}` : ""}${commands.length ? `<details><summary>命令结果 · ${commands.length}</summary>${commands.map(item => `<p>${escapeHtml(item.command || "命令")} · ${item.exitCode == null ? "尚未报告退出码" : `退出码 ${item.exitCode}`}</p>`).join("")}</details>` : ""}${diff ? `<details><summary>本轮差异</summary><pre>${escapeHtml(diff)}</pre></details>` : ""}`;
+    $("#resultsBody").innerHTML = `<p class="result-state">${escapeHtml(turnStatusLabel(turn?.status || "inProgress"))} · ${completed.length} 条命令成功${failed.length ? ` · ${failed.length} 条失败` : ""}</p><div class="markdown-body">${markdownHtml(answer)}</div>${renderResultsChanges(items, state.selectedThread?.cwd)}${commands.length ? `<details><summary>命令结果 · ${commands.length}</summary>${commands.map(item => `<p>${escapeHtml(item.command || "命令")} · ${item.exitCode == null ? "尚未报告退出码" : `退出码 ${item.exitCode}`}</p>`).join("")}</details>` : ""}`;
   }
 
   function renderGoalUsage() {
@@ -3664,8 +4027,7 @@
       return;
     }
     if (event.type === "backend_status") {
-      const { type, ...status } = event;
-      state.backendStatus = state.backendStatus?.backend ? {...state.backendStatus, backend:status} : status;
+      updateStreamBackendStatus(event);
       renderRawStatus();
       updateConnectivity();
       return;
@@ -4039,10 +4401,79 @@
     $("#statusHeroDetail").textContent = detail || labels[connectionState];
   }
 
-  function showThreadRoute() {
-    $("#appView").classList.remove("mobile-detail");
+  function isMobileThreadLayout() {
+    return window.matchMedia("(max-width: 720px)").matches;
+  }
+
+  function threadRouteHash(threadId) {
+    return `#thread=${encodeURIComponent(threadId)}`;
+  }
+
+  function listRouteUrl() {
+    return `${location.pathname}${location.search}`;
+  }
+
+  function recordMobileThreadRoute(threadId) {
+    const fromList = !$("#appView").classList.contains("mobile-detail");
+    const previousRoute = history.state?.mobileThreadRoute;
+    const route = {
+      threadId,
+      rootId: currentAgentRootId() || threadId,
+      trail: state.agentTrail,
+      fromList: fromList || Boolean(previousRoute?.fromList),
+    };
+    if (fromList) {
+      history.replaceState({ threadListScroll: $("#threadList").scrollTop }, "", listRouteUrl());
+      history.pushState({ mobileThreadRoute: route }, "", threadRouteHash(threadId));
+    } else {
+      history.replaceState({ mobileThreadRoute: route }, "", threadRouteHash(threadId));
+    }
+  }
+
+  function restoreThreadRoute(event) {
+    if ($("#imageViewerDialog").open) closeImageViewer(true);
+    if (!state.authenticated || state.announcementPending) return;
+    const threadId = new URLSearchParams(location.hash.slice(1)).get("thread");
+    if (!threadId) {
+      if (event) revealThreadList(event.state?.threadListScroll);
+      return;
+    }
+    // Dismissing an image navigates to the same thread; leave the timeline in place.
+    if (state.selectedId === threadId && (!isMobileThreadLayout() || $("#appView").classList.contains("mobile-detail"))) return;
+    const route = history.state?.mobileThreadRoute;
+    const preserveAgentNavigation = route?.threadId === threadId && Boolean(route.rootId);
+    if (preserveAgentNavigation) {
+      state.agentRootId = route.rootId;
+      state.agentTrail = route.trail || [];
+    }
+    selectThread(threadId, { silent: true, preserveAgentNavigation });
+  }
+
+  function revealThreadList(scrollTop) {
+    const app = $("#appView");
+    if (app.classList.contains("mobile-detail")) {
+      saveComposerDraft();
+      ++state.selectSequence; // An in-flight thread read must not navigate after Back.
+      closeAgentPreview(false);
+    }
+    app.classList.remove("mobile-detail");
     closeAllDialogs();
-    if (location.hash.startsWith("#thread=")) history.replaceState({}, "", `${location.pathname}${location.search}`);
+    if (Number.isFinite(scrollTop)) {
+      const list = $("#threadList");
+      list.scrollTop = scrollTop;
+      requestAnimationFrame(() => {
+        if (!app.classList.contains("mobile-detail") && !location.hash.startsWith("#thread=")) list.scrollTop = scrollTop;
+      });
+    }
+  }
+
+  function showThreadRoute() {
+    if (isMobileThreadLayout() && history.state?.mobileThreadRoute?.fromList) {
+      history.back();
+      return;
+    }
+    revealThreadList();
+    if (location.hash.startsWith("#thread=")) history.replaceState({}, "", listRouteUrl());
   }
 
   function showDialog(dialog) {

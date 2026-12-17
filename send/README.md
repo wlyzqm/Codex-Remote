@@ -9,7 +9,9 @@
 - 发送文字、图片和普通文件
 - 处理审批、权限、用户输入与 MCP 请求
 - 浏览当前项目中的文件
-- 切换主题和字号
+- 切换主题和字号；默认使用系统字体，首屏不下载完整中文字体
+- 手机会话页直接显示运行状态、待处理请求和中断入口；“本轮结果”可按文件展开变更
+- 支持历史分页的 Codex 先读取最近 6 轮，向前按需加载；旧版仍按原方式读取，并限制界面一次展示的项目数
 
 ## 运行方式
 
@@ -34,4 +36,15 @@ node --check send/sw.js
 node --test send/app.test.js send/markdown.test.js
 ```
 
-浏览器回归：运行 `node send/browser-fixture.cjs`（在项目根目录），打开 `http://127.0.0.1:18788/#thread=fixture`。该服务只使用虚构任务和认证信息；可通过 Chrome DevTools 调用 `runBrowserChecks()`。完成后停止服务并关闭测试页面。
+浏览器回归：运行 `node send/browser-fixture.cjs`（在项目根目录），打开 `http://127.0.0.1:18788/#thread=fixture`。该服务只使用虚构任务和认证信息；可通过 Chrome DevTools 调用 `runBrowserChecks()`。窄屏在会话页可额外调用 `runMobileWorkbenchChecks()`；从无会话链接的列表页启动 `runMobileHistoryChecks()`。完成后停止服务并关闭测试页面。
+
+手机端历史回归：在不超过 720px 的视口打开不带会话 hash 的 `http://127.0.0.1:18788/`，调用 `runMobileHistoryChecks()` 验证浏览器前进、返回、列表位置和子代理路径。
+
+
+## 桌面界面维护
+
+参考 [Chris 的 UI 精修说明](https://github.com/tinydesign-wq/chris-skills)，按「间距、视觉层级、图标、字体和文案」检查；作为设计参考，不是项目依赖。桌面优先多展示任务和代码：统一栅格，容器尽量不套卡片，常驻工具用低对比度，强调色留给主要操作和状态。手机仍保留触控尺寸，不继承鼠标场景下的紧凑尺寸。
+
+分页按「轮次」请求，单个很大的轮次可能仍有较大响应。窄屏和长会话回归应验证加载前后的阅读位置、断线重试，以及旧版读取路径。
+
+连接与设备诊断会显示已握手的 Codex app-server 版本（共享 daemon 的版本可能与磁盘上的 CLI 不同），以及当前使用分页还是旧版完整读取。切换到新的后端连接后会重新探测，不用为了清除浏览器的兼容状态而手动刷新。

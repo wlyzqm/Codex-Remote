@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -71,16 +72,17 @@ type pendingServerRequest struct {
 }
 
 type Status struct {
-	Connected       bool   `json:"connected"`
-	Transport       string `json:"transport"`
-	Generation      uint64 `json:"generation"`
-	ActiveTurns     int    `json:"activeTurns"`
-	PendingRequests int    `json:"pendingRequests"`
-	PendingReqBytes int    `json:"pendingRequestBytes"`
-	PendingRPCs     int    `json:"pendingRpcs"`
-	CodexBinary     string `json:"codexBinary,omitempty"`
-	NativeBinary    bool   `json:"nativeBinary"`
-	IdleTimeoutSec  int64  `json:"idleTimeoutSec"`
+	Connected        bool   `json:"connected"`
+	Transport        string `json:"transport"`
+	Generation       uint64 `json:"generation"`
+	ActiveTurns      int    `json:"activeTurns"`
+	PendingRequests  int    `json:"pendingRequests"`
+	PendingReqBytes  int    `json:"pendingRequestBytes"`
+	PendingRPCs      int    `json:"pendingRpcs"`
+	CodexBinary      string `json:"codexBinary,omitempty"`
+	AppServerVersion string `json:"appServerVersion,omitempty"`
+	NativeBinary     bool   `json:"nativeBinary"`
+	IdleTimeoutSec   int64  `json:"idleTimeoutSec"`
 }
 
 const (
@@ -140,6 +142,7 @@ type Client struct {
 	threadWorkspaceOrder []string
 	lastActivity         time.Time
 	transportKind        string
+	appServerVersion     string
 	resolved             resolvedBinary
 	idleStop             chan struct{}
 }
@@ -312,6 +315,7 @@ func (c *Client) activate(ctx context.Context, transport messageTransport, resol
 	c.current = transport
 	c.ready = false
 	c.transportKind = transport.Kind()
+	c.appServerVersion = ""
 	c.resolved = resolved
 	c.lastActivity = time.Now()
 	c.mu.Unlock()
@@ -331,7 +335,7 @@ func (c *Client) activate(ctx context.Context, transport messageTransport, resol
 	})
 	initCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	_, rpcErr, err := c.callOn(initCtx, transport, generation, "initialize", initialize)
+	initResult, rpcErr, err := c.callOn(initCtx, transport, generation, "initialize", initialize)
 	if err == nil && rpcErr != nil {
 		err = rpcErr
 	}
@@ -348,6 +352,7 @@ func (c *Client) activate(ctx context.Context, transport messageTransport, resol
 		c.mu.Unlock()
 		return errTransportClosed
 	}
+	c.appServerVersion = initializeVersion(initResult)
 	c.ready = true
 	c.mu.Unlock()
 	c.cfg.Logger.Printf("connected to Codex app-server via %s", transport.Kind())
@@ -355,14 +360,33 @@ func (c *Client) activate(ctx context.Context, transport messageTransport, resol
 	return nil
 }
 
+// Only disclose the advertised version, never the user agent (which can
+// include the platform, terminal, originator and other host details).
+var appServerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+
+func initializeVersion(result json.RawMessage) string {
+	var hello struct {
+		UserAgent string `json:"userAgent"`
+	}
+	if json.Unmarshal(result, &hello) != nil {
+		return ""
+	}
+	product, _, _ := strings.Cut(hello.UserAgent, " ")
+	name, version, ok := strings.Cut(product, "/")
+	if !ok || name == "" || len(version) > 64 || !appServerVersionPattern.MatchString(version) {
+		return ""
+	}
+	return version
+}
+
 func (c *Client) callOn(ctx context.Context, transport messageTransport, generation uint64, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
 	if len(params) == 0 {
 		params = json.RawMessage(`{}`)
 	}
 	c.mu.Lock()
-	if c.reloading || c.current != transport || c.generation != generation {
+	if c.reloading || transport == nil || c.current != transport || c.generation != generation {
 		c.mu.Unlock()
-		return nil, nil, errTransportClosed
+		return nil, nil, fmt.Errorf("%w: %w", ErrNotSubmitted, errTransportClosed)
 	}
 	c.nextID++
 	id := c.nextID
@@ -1297,16 +1321,17 @@ func (c *Client) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return Status{
-		Connected:       c.current != nil && c.ready,
-		Transport:       c.transportKind,
-		Generation:      c.generation,
-		ActiveTurns:     len(c.activeTurns),
-		PendingRequests: len(c.requests),
-		PendingReqBytes: c.requestBytes,
-		PendingRPCs:     len(c.pending),
-		CodexBinary:     c.resolved.Path,
-		NativeBinary:    c.resolved.Native,
-		IdleTimeoutSec:  int64(c.cfg.IdleTimeout.Seconds()),
+		Connected:        c.current != nil && c.ready,
+		Transport:        c.transportKind,
+		Generation:       c.generation,
+		ActiveTurns:      len(c.activeTurns),
+		PendingRequests:  len(c.requests),
+		PendingReqBytes:  c.requestBytes,
+		PendingRPCs:      len(c.pending),
+		CodexBinary:      c.resolved.Path,
+		AppServerVersion: c.appServerVersion,
+		NativeBinary:     c.resolved.Native,
+		IdleTimeoutSec:   int64(c.cfg.IdleTimeout.Seconds()),
 	}
 }
 
@@ -1325,14 +1350,22 @@ func (c *Client) disconnect(transport messageTransport, generation uint64, reaso
 // disconnectLocked requires startMu. Keeping lifecycle mutation under one lock
 // prevents a reconnect from racing the old reader loop's final EOF.
 func (c *Client) disconnectLocked(transport messageTransport, generation uint64, reason string) {
+	c.detachLocked(transport, generation, reason, time.Time{})
+}
+
+// Caller holds startMu. For an idle transport, check again under the same
+// mutex that detaches it, so a newly registered RPC cannot race the decision.
+func (c *Client) detachLocked(transport messageTransport, generation uint64, reason string, idleAt time.Time) bool {
 	c.mu.Lock()
-	if c.current != transport || c.generation != generation {
+	if transport == nil || c.current != transport || c.generation != generation ||
+		(!idleAt.IsZero() && !c.isIdleLocked(idleAt)) {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	c.current = nil
 	c.ready = false
 	c.transportKind = ""
+	c.appServerVersion = ""
 	c.resolved = resolvedBinary{}
 	failed := c.pending
 	requests := c.requests
@@ -1362,6 +1395,7 @@ func (c *Client) disconnectLocked(transport messageTransport, generation uint64,
 	}
 	c.cfg.Logger.Printf("Codex app-server disconnected: %s", reason)
 	c.emitStatus(reason)
+	return true
 }
 
 func (c *Client) emitStatus(reason string) {
@@ -1372,19 +1406,31 @@ func (c *Client) emitStatus(reason string) {
 	})
 }
 
+func (c *Client) isIdleLocked(now time.Time) bool {
+	return !c.closed && c.ready && c.current != nil && c.cfg.IdleTimeout > 0 &&
+		len(c.activeTurns) == 0 && len(c.requests) == 0 && len(c.pending) == 0 &&
+		now.Sub(c.lastActivity) >= c.cfg.IdleTimeout
+}
+
+func (c *Client) disconnectIdle(now time.Time) bool {
+	c.mu.Lock()
+	transport, generation, possiblyIdle := c.current, c.generation, c.isIdleLocked(now)
+	c.mu.Unlock()
+	if !possiblyIdle {
+		return false
+	}
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	return c.detachLocked(transport, generation, "idle timeout", now)
+}
+
 func (c *Client) idleLoop() {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ticker.C:
-			c.mu.Lock()
-			transport := c.current
-			generation := c.generation
-			idle := transport != nil && len(c.activeTurns) == 0 && len(c.requests) == 0 && len(c.pending) == 0 && time.Since(c.lastActivity) >= c.cfg.IdleTimeout
-			c.mu.Unlock()
-			if idle {
-				c.disconnect(transport, generation, "idle timeout")
+		case now := <-ticker.C:
+			if c.disconnectIdle(now) {
 				// This process is intentionally tiny and often sits unused for
 				// hours. Return transient JSON/RPC buffers to the OS at the one
 				// lifecycle point where a short GC pause cannot affect a turn.

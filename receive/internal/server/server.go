@@ -505,7 +505,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 
 func requiresExistingThread(method string) bool {
 	switch method {
-	case "thread/resume", "thread/fork", "thread/name/set", "thread/archive", "thread/unarchive",
+	case "thread/resume", "thread/fork", "thread/name/set", "thread/archive", "thread/unarchive", "thread/turns/list",
 		"thread/goal/get", "thread/goal/set", "thread/goal/clear", "thread/compact/start", "review/start",
 		"turn/start", "turn/steer", "turn/interrupt":
 		return true

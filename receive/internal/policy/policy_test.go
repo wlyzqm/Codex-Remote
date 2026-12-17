@@ -241,6 +241,7 @@ func TestStandardClientPolicy(t *testing.T) {
 		"model/list":              json.RawMessage(`{"cursor":null,"limit":100,"includeHidden":false}`),
 		"thread/list":             json.RawMessage(`{"cursor":null,"limit":100,"sortKey":"updated_at","sortDirection":"desc","archived":false,"searchTerm":"remote","sourceKinds":["subAgent","subAgentThreadSpawn"],"ancestorThreadId":"root"}`),
 		"thread/read":             json.RawMessage(`{"threadId":"thread-1","includeTurns":true}`),
+		"thread/turns/list":       json.RawMessage(`{"threadId":"thread-1","limit":6,"sortDirection":"desc","itemsView":"full","cursor":"fixture-cursor"}`),
 		"thread/name/set":         json.RawMessage(`{"threadId":"thread-1","name":"Remote session"}`),
 		"thread/archive":          json.RawMessage(`{"threadId":"thread-1"}`),
 		"thread/unarchive":        json.RawMessage(`{"threadId":"thread-1"}`),
@@ -263,16 +264,19 @@ func TestStandardClientPolicy(t *testing.T) {
 		method string
 		raw    json.RawMessage
 	}{
-		"future model override": {"model/list", json.RawMessage(`{"provider":"other"}`)},
-		"both ancestry filters": {"thread/list", json.RawMessage(`{"parentThreadId":"p","ancestorThreadId":"a"}`)},
-		"unknown source":        {"thread/list", json.RawMessage(`{"sourceKinds":["remoteControl"]}`)},
-		"huge page":             {"thread/list", json.RawMessage(`{"limit":100000}`)},
-		"read override":         {"thread/read", json.RawMessage(`{"threadId":"thread-1","path":"/etc/passwd"}`)},
-		"multiline name":        {"thread/name/set", json.RawMessage("{\"threadId\":\"thread-1\",\"name\":\"bad\\nname\"}")},
-		"invalid goal status":   {"thread/goal/set", json.RawMessage(`{"threadId":"thread-1","status":"running"}`)},
-		"invalid goal budget":   {"thread/goal/set", json.RawMessage(`{"threadId":"thread-1","tokenBudget":0}`)},
-		"interrupt override":    {"turn/interrupt", json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","force":true}`)},
-		"rate override":         {"account/rateLimits/read", json.RawMessage(`{"accountId":"other"}`)},
+		"future model override":  {"model/list", json.RawMessage(`{"provider":"other"}`)},
+		"both ancestry filters":  {"thread/list", json.RawMessage(`{"parentThreadId":"p","ancestorThreadId":"a"}`)},
+		"unknown source":         {"thread/list", json.RawMessage(`{"sourceKinds":["remoteControl"]}`)},
+		"huge page":              {"thread/list", json.RawMessage(`{"limit":100000}`)},
+		"read override":          {"thread/read", json.RawMessage(`{"threadId":"thread-1","path":"/etc/passwd"}`)},
+		"oversized turn page":    {"thread/turns/list", json.RawMessage(`{"threadId":"thread-1","limit":13}`)},
+		"history path override":  {"thread/turns/list", json.RawMessage(`{"threadId":"thread-1","path":"/fixture"}`)},
+		"history missing thread": {"thread/turns/list", json.RawMessage(`{"cursor":"fixture-cursor"}`)},
+		"multiline name":         {"thread/name/set", json.RawMessage("{\"threadId\":\"thread-1\",\"name\":\"bad\\nname\"}")},
+		"invalid goal status":    {"thread/goal/set", json.RawMessage(`{"threadId":"thread-1","status":"running"}`)},
+		"invalid goal budget":    {"thread/goal/set", json.RawMessage(`{"threadId":"thread-1","tokenBudget":0}`)},
+		"interrupt override":     {"turn/interrupt", json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","force":true}`)},
+		"rate override":          {"account/rateLimits/read", json.RawMessage(`{"accountId":"other"}`)},
 	}
 	for name, test := range invalid {
 		t.Run(name, func(t *testing.T) {

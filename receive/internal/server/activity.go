@@ -75,7 +75,8 @@ func (s *Server) Observe(data []byte) {
 	}
 	var event struct {
 		Type, Method, Key, Reason string
-		Connected                 bool
+		Connected                 *bool
+		Status                    struct{ Connected *bool }
 		Decision                  any
 		Request                   struct {
 			Key, Method string
@@ -135,7 +136,11 @@ func (s *Server) Observe(data []byte) {
 			}
 		}
 	case "backend_status":
-		if !event.Connected {
+		connected := event.Status.Connected
+		if connected == nil {
+			connected = event.Connected
+		}
+		if connected != nil && !*connected {
 			for i := range a.History {
 				if a.History[i].Status == "pending" {
 					a.History[i].Status = "disconnected"

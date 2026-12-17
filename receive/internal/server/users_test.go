@@ -292,8 +292,10 @@ func TestSharedBackendOwnershipEventsAndReplay(t *testing.T) {
 			t.Fatal(string(list))
 		}
 		raw, _ := json.Marshal(map[string]any{"threadId": test.other})
-		if _, _, err = test.s.backend.Call(ctx, "thread/read", raw); err == nil {
-			t.Fatal("cross-user thread read allowed")
+		for _, method := range []string{"thread/read", "thread/turns/list"} {
+			if _, _, err = test.s.backend.Call(ctx, method, raw); err == nil {
+				t.Fatalf("cross-user %s allowed", method)
+			}
 		}
 	}
 	event, _ := json.Marshal(map[string]any{"type": "notification", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": aliceID, "delta": "alice private"}})

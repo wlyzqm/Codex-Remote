@@ -10,7 +10,7 @@ function appInternals(elements = {}, globals = {}, overrides = {}) {
   const replacements = Object.keys(overrides).map((name) => `${name} = globalThis.__testOverrides.${name};`).join("\n");
   const source = fs.readFileSync(path, "utf8").replace(
     /\n\}\)\(\);\s*$/,
-    `\n ${replacements}\n  globalThis.__appTest = { CLIENT_VERSION, renderDiagnostics, defaultWorkspaceDirectory, openNewThreadDialog, loadDirectory, accountStorageKey, accountTierEntries, reasoningEffortEntries, renderTimeline, renderProjectDirectory, state, loadThreads, renderGoalUsage, scheduleStateRefresh, saveComposerDraft, restoreComposerDraft, composerDraft, saveSubmission, readSubmission, sendComposer, deliverComposerSubmission, createThread, HttpError, upsertTurn, appendItemField, mergeLiveThreadSnapshot, mergeTimelineItem, incrementalReasoningItem, rateWindowHtml, renderItem, codeLanguage, highlightSource, resolveLocalImage, visibleChildTurns, composerDeliveryAccepted, setComposerDelivery, renderComposerDelivery, dismissComposerDelivery };\n})();`,
+    `\n ${replacements}\n  globalThis.__appTest = { CLIENT_VERSION, renderDiagnostics, defaultWorkspaceDirectory, openNewThreadDialog, loadDirectory, accountStorageKey, accountTierEntries, reasoningEffortEntries, renderTimeline, renderProjectDirectory, state, loadThreads, renderGoalUsage, scheduleStateRefresh, saveComposerDraft, restoreComposerDraft, composerDraft, saveSubmission, readSubmission, sendComposer, deliverComposerSubmission, createThread, HttpError, upsertTurn, appendItemField, mergeLiveThreadSnapshot, mergeTimelineItem, incrementalReasoningItem, rateWindowHtml, renderItem, codeLanguage, highlightSource, resolveLocalImage, visibleChildTurns, composerDeliveryAccepted, setComposerDelivery, renderComposerDelivery, dismissComposerDelivery, collectReviewChanges, splitReviewDiff, renderReviewPatch, renderResultsChanges, historyPagingNotSupported, readThreadWindow, mergeThreadWindow, trackHistoryBackend, updateStreamBackendStatus, diagnosticText };\n})();`,
   );
   const context = { document: { addEventListener() {}, querySelector: (selector) => elements[selector] || null, querySelectorAll: () => [] }, window: {}, console, __testOverrides: overrides, ...globals };
   vm.runInNewContext(source, context, { filename: path });
@@ -469,4 +469,129 @@ test("a rejected unsent creation can be corrected while an uncertain creation ke
     assert.equal(elements["#createThreadSubmit"].textContent, code === "submission_not_sent" ? "创建并发送" : "核对创建");
     assert.equal(elements["#newThreadForm"].noValidate, code !== "submission_not_sent");
   }
+});
+
+test("review shows colored unified changes without treating headers as edits", () => {
+  const { renderReviewPatch } = appInternals();
+  const patch = [
+    "--- a/a.js", "+++ b/a.js", "@@ -1,2 +1,2 @@", " shared",
+    "-- before", "++ <script>alert(1)</script>", "\\ No newline at end of file",
+  ].join("\n");
+  const result = renderReviewPatch(patch);
+  assert.equal(result.additions, 1);
+  assert.equal(result.deletions, 1);
+  assert.match(result.html, /is-meta">\+\+\+ b\/a\.js/);
+  assert.match(result.html, /is-context"> shared/);
+  assert.match(result.html, /is-added">\+\+ &lt;script&gt;/);
+  assert.doesNotMatch(result.html, /<script>/);
+  assert.match(renderReviewPatch("<binary>").html, /review-diff-plain.*&lt;binary&gt;/);
+  assert.match(renderReviewPatch("@@ -0,0 +1,500 @@\n" + "+x\n".repeat(500)).html, /review-diff-plain/);
+});
+
+test("review results use the latest aggregate and preserve authorized typed-file paths", () => {
+  const { renderResultsChanges, renderItem, splitReviewDiff } = appInternals();
+  const patch = [
+    'diff --git "a/src/a file.js" "b/src/a file.js"',
+    '--- "a/src/a file.js"', '+++ "b/src/a file.js"', "@@ -1 +1 @@", "-old", "+new",
+    "diff --git a/removed.js b/removed.js", "--- a/removed.js", "+++ /dev/null", "@@ -1 +0,0 @@", "-deleted",
+    "diff --git a/icon.png b/icon.png", "Binary files a/icon.png and b/icon.png differ",
+  ].join("\n");
+  assert.deepEqual(Array.from(splitReviewDiff(patch), (f) => [f.path, f.kind]), [["src/a file.js", "UPDATE"], ["removed.js", "DELETE"], ["icon.png", "UPDATE"]]);
+  const changes = { id: "changes", type: "fileChange", changes: [{ path: "/project/src/a file.js", kind: "update", diff: "old typed patch" }, { path: "/project/typed-only.js", kind: "add" }] };
+  const items = [{ type: "turnDiff", diff: "older snapshot" }, changes, { type: "turnDiff", diff: patch }];
+  const results = renderResultsChanges(items, "/project");
+  assert.match(results, /变更文件 · 4/);
+  assert.match(results, /data-result-path="\/project\/src\/a file\.js"/);
+  assert.doesNotMatch(results, /data-result-path="(?:removed\.js|icon\.png)"|older snapshot|old typed patch/);
+  assert.match(results, /typed-only\.js/);
+  assert.match(renderItem(changes), /data-review-diff=.*打开文件/s);
+  assert.match(renderResultsChanges([{ type: "turnDiff", diff: "<unknown>" }]), /本轮原始差异.*&lt;unknown&gt;/s);
+});
+
+test("review results retain typed patches available in cold history", () => {
+  const { renderResultsChanges } = appInternals();
+  const first = "@@ -1 +1 @@\n-old\n+next";
+  const second = "@@ -1 +1 @@\n-next\n+new";
+  const events = [first, first, second].map(diff => ({ type: "fileChange", changes: [{ path: "a.js", diff }] }));
+  const result = renderResultsChanges(events, "/project");
+  assert.match(result, /变更文件 · 1/);
+  assert.equal((result.match(/class="review-diff-file"/g) || []).length, 1);
+  assert.equal((result.match(/review-diff-patch-label/g) || []).length, 2);
+  assert.match(result, /is-added">\+new/);
+});
+
+
+test("recent history uses bounded newest-first reads and exposes turns chronologically", async () => {
+  const calls = [];
+  const { readThreadWindow } = appInternals({}, {}, {rpc: async (method, params) => {
+    calls.push([method, params]);
+    if (method === "thread/read") return {thread:{id:"session",runtime:{model:"fixture"}}};
+    return {data:[{id:"t3",items:[]},{id:"t2",items:[]}],nextCursor:"older"};
+  }});
+  const result = await readThreadWindow("session");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["thread/read",{threadId:"session",includeTurns:false}],
+    ["thread/turns/list",{threadId:"session",sortDirection:"desc",itemsView:"full",limit:6}],
+  ]);
+  assert.equal(result.history.nextCursor,"older");
+  assert.equal(result.thread.runtime.model,"fixture");
+  assert.deepEqual(Array.from(result.thread.turns, t=>t.id),["t2","t3"]);
+});
+
+test("history falls back on known unsupported methods, not access denial or broken pages", async () => {
+  const calls = [];
+  const { readThreadWindow, HttpError, historyPagingNotSupported, state } = appInternals({}, {}, {rpc: async (method, params) => {
+    calls.push([method,params.includeTurns]);
+    if (method === "thread/read") return {thread:{id:"session",turns:[]}};
+    throw new HttpError("old upstream",422,{error:{code:-32601}});
+  }});
+  const result = await readThreadWindow("session");
+  assert.equal(result.history,null);
+  assert.equal(state.historyPagingUnsupported,true);
+  assert.deepEqual(calls,[["thread/read",false],["thread/turns/list",undefined],["thread/read",true]]);
+  assert.equal(historyPagingNotSupported(new HttpError("old receiver",403,{error:{code:"method_not_allowed"}})),true);
+  assert.equal(historyPagingNotSupported(new HttpError("denied",403,{error:{code:"thread_not_allowed"}})),false);
+  const broken = appInternals({}, {}, {rpc:async method=>method==="thread/read"?{thread:{id:"x"}}:{data:{not:"an array"}}});
+  await assert.rejects(broken.readThreadWindow("x"),/无法读取的历史分页/);
+  assert.equal(broken.state.historyPagingUnsupported,false);
+});
+
+test("live history refresh keeps loaded pages and restarts from the head if the windows are disjoint", () => {
+  const { mergeThreadWindow } = appInternals();
+  const turn = id=>({id,items:[]});
+  const history={threadId:"a",nextCursor:"older"};
+  const latestHistory={threadId:"a",nextCursor:"fresh"};
+  const previous={id:"a", turns:["t1","t2","t3"].map(turn)};
+  const merge=latest=>mergeThreadWindow(previous,history,{id:"a",turns:latest.map(turn)},latestHistory);
+  assert.deepEqual(Array.from(merge(["t2","t3","t4"]).thread.turns,t=>t.id),["t1","t2","t3","t4"]);
+  assert.equal(merge(["t2","t3","t4"]).history,history);
+  assert.deepEqual(Array.from(merge(["t9","t10"]).thread.turns,t=>t.id),["t9","t10"]);
+  assert.equal(merge(["t9","t10"]).history,latestHistory);
+});
+
+
+test("nested backend status preserves receiver metadata and reprobes once per connection", () => {
+  const { state, updateStreamBackendStatus, diagnosticText } = appInternals({}, {
+    navigator:{onLine:true,userAgent:"fixture"}, window:{isSecureContext:true},
+  });
+  state.eventInstanceId = "receiver-a";
+  state.backendStatus = {receiverVersion:"0.8.2", allowedRoots:["/fixture"]};
+  updateStreamBackendStatus({type:"backend_status",status:{connected:true,generation:3,appServerVersion:"0.178.0",transport:"shared-daemon"}});
+  state.historyPagingUnsupported = true;
+  assert.match(diagnosticText(), /0\.178\.0.*shared-daemon/);
+  assert.match(diagnosticText(), /完整读取/);
+  updateStreamBackendStatus({type:"backend_status",status:{connected:false,generation:3}});
+  assert.equal(state.backendStatus.backend.connected,false);
+  updateStreamBackendStatus({type:"backend_status",status:{connected:true,generation:3}});
+  assert.equal(state.historyPagingUnsupported,true);
+  updateStreamBackendStatus({type:"backend_status",status:{connected:true,generation:4,appServerVersion:"0.179.0"}});
+  assert.equal(state.historyPagingUnsupported,false);
+  assert.equal(state.historyProbeEpoch,1);
+  updateStreamBackendStatus({type:"backend_status",status:{connected:false,generation:3}});
+  assert.equal(state.backendStatus.backend.generation,4);
+  state.eventInstanceId = "receiver-b";
+  updateStreamBackendStatus({type:"backend_status",connected:true,generation:1});
+  assert.equal(state.historyProbeEpoch,2);
+  assert.equal(state.backendStatus.receiverVersion,"0.8.2");
+  assert.equal(state.backendStatus.allowedRoots[0],"/fixture");
 });
