@@ -1,10 +1,10 @@
-const CACHE_NAME = "codex-remote-shell-v54";
+const CACHE_NAME = "codex-remote-shell-v55";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./styles.css?v=20261217.3",
   "./markdown.js?v=20260913.1",
-  "./app.js?v=20261217.3",
+  "./app.js?v=20261217.4",
   "./manifest.webmanifest?v=20260831.3",
   "./icon.png?v=20260831.1",
 ];

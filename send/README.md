@@ -36,7 +36,7 @@ node --check send/sw.js
 node --test send/app.test.js send/markdown.test.js
 ```
 
-浏览器回归：运行 `node send/browser-fixture.cjs`（在项目根目录），打开 `http://127.0.0.1:18788/#thread=fixture`。该服务只使用虚构任务和认证信息；可通过 Chrome DevTools 调用 `runBrowserChecks()`。窄屏在会话页可额外调用 `runMobileWorkbenchChecks()`；从无会话链接的列表页启动 `runMobileHistoryChecks()`。完成后停止服务并关闭测试页面。
+浏览器回归：运行 `node send/browser-fixture.cjs`（在项目根目录），打开 `http://127.0.0.1:18788/#thread=fixture`。该服务只使用虚构任务和认证信息；可通过 Chrome DevTools 调用 `runBrowserChecks()`；用 `runStreamingStabilityChecks()` 验证实时输出不会打断旧消息的选区、键盘焦点或阅读位置。窄屏在会话页可额外调用 `runMobileWorkbenchChecks()`；从无会话链接的列表页启动 `runMobileHistoryChecks()`。完成后停止服务并关闭测试页面。
 
 手机端历史回归：在不超过 720px 的视口打开不带会话 hash 的 `http://127.0.0.1:18788/`，调用 `runMobileHistoryChecks()` 验证浏览器前进、返回、列表位置和子代理路径。
 

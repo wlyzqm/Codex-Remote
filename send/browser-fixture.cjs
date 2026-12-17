@@ -21,7 +21,7 @@ http.createServer(async (req,res)=>{
  const u=new URL(req.url,'http://localhost'); let body='';for await(const chunk of req)body+=chunk;
  const json=value=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
  if(u.pathname==='/api/session')return json({authenticated:true});
- if(u.pathname==='/api/status')return json({receiverVersion:'0.8.2',backend:{connected:true,transport:'shared-daemon',generation:1,appServerVersion:'0.178.0'},eventInstanceId:'fixture',workspaceMode:'unrestricted'});
+ if(u.pathname==='/api/status')return json({receiverVersion:'0.8.3',backend:{connected:true,transport:'shared-daemon',generation:1,appServerVersion:'0.178.0'},eventInstanceId:'fixture',workspaceMode:'unrestricted'});
  if(u.pathname==='/api/events'){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write(': fixture\n\n');return;}
  if(u.pathname==='/api/requests')return json({requests:[],history:[]});
  if(u.pathname==='/api/codex/settings'){

@@ -1607,64 +1607,158 @@
     });
   }
 
+  // Keep stable rows mounted: replacing a parent also loses selection, focus,
+  // nested disclosures and decoded images even when their markup did not change.
+  const timelineChildren = new WeakMap();
+  const timelineItemMarkup = new WeakMap();
+  let renderedTimelineThread = null;
+
+  function patchTimelineChildren(parent, entries, mounted) {
+    const previous = timelineChildren.get(parent) || new Map();
+    const next = new Map();
+    const occurrences = new Map();
+    for (const entry of entries) {
+      const occurrence = occurrences.get(entry.key) || 0;
+      occurrences.set(entry.key, occurrence + 1);
+      const key = JSON.stringify([entry.key, occurrence]);
+      const old = previous.get(key);
+      let node = old?.node;
+      if (!node || node.parentNode !== parent || old.html !== entry.html) {
+        const template = document.createElement("template");
+        template.innerHTML = entry.html;
+        node = template.content.firstElementChild;
+        if (old?.node.parentNode === parent) {
+          restoreTimelineDisclosures(old.node, node);
+          old.node.replaceWith(node);
+        }
+        mounted.push(node);
+      }
+      next.set(key, { node, html: entry.html });
+      if (entry.children) patchTimelineChildren(node, entry.children, mounted);
+    }
+    for (const [key, { node }] of previous) if (!next.has(key)) node.remove();
+    let position = parent.firstElementChild;
+    for (const { node } of next.values()) {
+      if (node !== position) parent.insertBefore(node, position);
+      position = node.nextElementSibling;
+    }
+    timelineChildren.set(parent, next);
+  }
+
+  function restoreTimelineDisclosures(previous, current) {
+    if (previous.matches("details[open]") && current.matches("details")) current.open = true;
+    const openDiffs = new Set($$("details[open][data-review-diff]", previous).map((details) => details.dataset.reviewDiff));
+    for (const details of $$("details[data-review-diff]", current)) details.open = openDiffs.has(details.dataset.reviewDiff);
+    if ($("details.command-actions[open]", previous)) {
+      const actions = $("details.command-actions", current);
+      if (actions) actions.open = true;
+    }
+  }
+
   function renderTimeline(forceBottom = false) {
     const container = $("#timeline");
     const previousScrollTop = container.scrollTop;
-    const openDetails = new Set($$("details.item[open][data-item-id]", container).map((details) => details.dataset.itemId));
-    const openDiffs = new Set($$("details[open][data-review-diff]", container).map((details) => details.dataset.reviewDiff));
-    const userInteracting = openDetails.size > 0 || Date.now() < state.timelineInteractionUntil;
-    const nearBottom = !userInteracting && (forceBottom || container.scrollHeight - container.scrollTop - container.clientHeight < 130);
+    const selection = window.getSelection();
+    const selecting = selection && !selection.isCollapsed &&
+      (container.contains(selection.anchorNode) || container.contains(selection.focusNode));
+    const userInteracting = selecting || container.contains(document.activeElement) ||
+      Boolean($("details.item[open][data-item-id]", container)) || Date.now() < state.timelineInteractionUntil;
+    const nearBottom = !userInteracting && (forceBottom || container.scrollHeight - previousScrollTop - container.clientHeight < 130);
     const turns = state.selectedId !== currentAgentRootId()
       ? visibleChildTurns(state.selectedThread, agentParentThread(state.selectedId))
       : Array.isArray(state.selectedThread?.turns) ? state.selectedThread.turns : [];
     const hasOlderPage = Boolean(state.timelineHistory?.nextCursor);
     if (!turns.length && !hasOlderPage) {
-      container.innerHTML = '<div class="timeline-empty">此会话还没有消息。可以从下方发送第一条指令。</div>';
+      if (!container.querySelector(":scope > .timeline-empty")) {
+        container.innerHTML = '<div class="timeline-empty">此会话还没有消息。可以从下方发送第一条指令。</div>';
+      }
       return;
+    }
+    const viewportTop = nearBottom ? null : container.getBoundingClientRect().top;
+    const anchor = viewportTop === null ? null : $$(".turn-block > .item", container).find((row) => row.getBoundingClientRect().bottom > viewportTop);
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    let inner = container.firstElementChild;
+    if (renderedTimelineThread !== state.selectedId || !inner?.classList.contains("timeline-inner")) {
+      inner = document.createElement("div");
+      inner.className = "timeline-inner";
+      container.replaceChildren(inner);
+      renderedTimelineThread = state.selectedId;
     }
     const totalItems = turns.reduce((sum, turn) => sum + (turn.items?.length || 0), 0);
     let skip = Math.max(0, totalItems - state.timelineLimit);
     const hiddenItems = skip;
-    const visible = turns.map((turn, index) => {
+    const entries = [];
+    if (hiddenItems || hasOlderPage) {
+      const olderLabel = state.timelineHistoryBusy ? "正在加载…" : hiddenItems ? `加载更早消息 · 已加载 ${hiddenItems} 项` : "加载更早消息";
+      entries.push({ key: "older", html: `<button type="button" class="secondary-button load-older" data-load-older="${hiddenItems ? "local" : "remote"}" ${state.timelineHistoryBusy ? "disabled aria-busy=true" : ""}>${olderLabel}</button>` });
+    }
+    turns.forEach((turn, index) => {
       const count = turn.items?.length || 0;
-      if (skip >= count && count) { skip -= count; return ""; }
-      const sliced = skip ? { ...turn, items: turn.items.slice(skip) } : turn;
-      skip = 0;
-      return renderTurn(sliced, index);
-    }).join("");
-    const olderLabel = state.timelineHistoryBusy ? "正在加载…" : hiddenItems ? `加载更早消息 · 已加载 ${hiddenItems} 项` : "加载更早消息";
-    const older = hiddenItems || hasOlderPage
-      ? `<button type="button" class="secondary-button load-older" data-load-older="${hiddenItems ? "local" : "remote"}" ${state.timelineHistoryBusy ? "disabled aria-busy=true" : ""}>${olderLabel}</button>`
-      : "";
-    container.innerHTML = `<div class="timeline-inner">${older}${visible}</div>`;
-    $$("details.item[data-item-id]", container).forEach((details) => { details.open = openDetails.has(details.dataset.itemId); });
-    $$("details[data-review-diff]", container).forEach((details) => { details.open = openDiffs.has(details.dataset.reviewDiff); });
-    requestAnimationFrame(() => {
-      $$('[data-artifact-image], [data-message-image]', container).forEach((image) => {
-        if (image.complete && image.naturalWidth === 0) handleArtifactError({ target: image });
+      if (skip >= count && count) { skip -= count; return; }
+      const turnId = turn.id || String(index);
+      entries.push({
+        key: `turn:${turnId}`,
+        html: `<section class="turn-block" data-turn-id="${escapeHtml(turnId)}"></section>`,
+        children: renderTurnEntries(turn, index, skip),
       });
+      skip = 0;
+    });
+    const mounted = [];
+    patchTimelineChildren(inner, entries, mounted);
+    const images = new Set(mounted.flatMap((node) => $$("[data-artifact-image], [data-message-image]", node)));
+    if (images.size) requestAnimationFrame(() => {
+      for (const image of images) if (image.isConnected && image.complete && image.naturalWidth === 0) handleArtifactError({ target: image });
     });
     if (nearBottom) scrollTimelineToEnd(false);
-    else { container.scrollTop = previousScrollTop; updateJumpLatest(); }
+    else {
+      container.scrollTop = anchor?.isConnected
+        ? container.scrollTop + anchor.getBoundingClientRect().top - anchorTop
+        : previousScrollTop;
+      updateJumpLatest();
+    }
   }
 
-  function renderTurn(turn, index) {
+  function renderTurnEntries(turn, index, skip = 0) {
     const status = turn.status || "completed";
     const items = Array.isArray(turn.items) ? turn.items : [];
     const active = status === "inProgress";
     const lastAgentIndex = active ? findLastIndex(items, (item) => item.type === "agentMessage") : -1;
     const activeReasoningIndex = active ? findLastIndex(items, (item, itemIndex) => item.type === "reasoning" && item.status !== "completed" && itemIndex > lastAgentIndex) : -1;
+    const entries = [{ key: "label", html: `<div class="turn-label"><span>第 ${index + 1} 轮</span><span class="turn-state ${escapeHtml(status)}">${escapeHtml(turnStatusLabel(status))}</span>${turn.durationMs ? `<span>${formatDuration(turn.durationMs)}</span>` : ""}</div>` }];
     let previousReasoning = null;
-    const rendered = items.map((item, itemIndex) => {
+    for (let itemIndex = skip; itemIndex < items.length; itemIndex++) {
+      const item = items[itemIndex];
+      if (!item || typeof item !== "object") continue;
       const visibleItem = item.type === "reasoning" ? incrementalReasoningItem(item, previousReasoning) : item;
       if (item.type === "reasoning") previousReasoning = item;
-      return renderItem(visibleItem, active && itemIndex === lastAgentIndex, itemIndex === activeReasoningIndex);
-    }).join("");
-    const error = turn.error ? `<div class="error-item">${escapeHtml(turn.error.message || safeStringify(turn.error))}</div>` : "";
+      const html = renderTimelineItem(visibleItem, active && itemIndex === lastAgentIndex, itemIndex === activeReasoningIndex);
+      if (html) entries.push({ key: item.id ? `item:${item.id}` : `anonymous:${item.type}:${itemIndex}`, html });
+    }
+    if (entries.length === 1) entries.push({ key: "waiting", html: '<div class="timeline-empty">等待事件…</div>' });
+    if (turn.error) entries.push({ key: "error", html: `<div class="error-item">${escapeHtml(turn.error.message || safeStringify(turn.error))}</div>` });
+    return entries;
+  }
+
+  function renderTurn(turn, index) {
     return `<section class="turn-block" data-turn-id="${escapeHtml(turn.id || String(index))}">
-      <div class="turn-label"><span>第 ${index + 1} 轮</span><span class="turn-state ${escapeHtml(status)}">${escapeHtml(turnStatusLabel(status))}</span>${turn.durationMs ? `<span>${formatDuration(turn.durationMs)}</span>` : ""}</div>
-      ${rendered || '<div class="timeline-empty">等待事件…</div>'}${error}
+      ${renderTurnEntries(turn, index).map(({ html }) => html).join("")}
     </section>`;
+  }
+
+  function renderTimelineItem(item, streaming, activeReasoning) {
+    // These are the expensive pure rows. Patch notifications replace the
+    // changes array; other row types can depend on wider UI state.
+    let input;
+    if (item.type === "agentMessage") input = item.text;
+    else if (item.type === "fileChange") input = item.changes;
+    else if (item.type === "turnDiff") input = item.diff;
+    else return renderItem(item, streaming, activeReasoning);
+    const cached = timelineItemMarkup.get(item);
+    if (cached && cached.input === input && cached.status === item.status &&
+        cached.id === item.id && cached.type === item.type && cached.streaming === streaming) return cached.html;
+    const html = renderItem(item, streaming, activeReasoning);
+    timelineItemMarkup.set(item, { input, status: item.status, id: item.id, type: item.type, streaming, html });
+    return html;
   }
 
   function reasoningTextParts(value) {
@@ -2068,9 +2162,7 @@
         const cursor = history?.nextCursor;
         if (!cursor || history.threadId !== threadId) return;
         state.timelineHistoryBusy = true;
-        button.disabled = true;
-        button.setAttribute("aria-busy", "true");
-        button.textContent = "正在加载…";
+        renderTimeline(false);
         const page = await readTurnPage(threadId, { cursor });
         if (!stillSelected() || state.timelineHistory !== history || !state.selectedThread) return;
         const present = new Set((state.selectedThread.turns || []).map(turn => turn.id));
@@ -3685,7 +3777,7 @@
   }
 
 
-  const CLIENT_VERSION = "0.8.2";
+  const CLIENT_VERSION = "0.8.3";
 
   function diagnosticText() {
     const backend = state.backendStatus?.backend || state.backendStatus || {};

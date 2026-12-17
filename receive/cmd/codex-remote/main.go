@@ -24,7 +24,7 @@ import (
 	"codex-remote/internal/server"
 )
 
-var version = "0.8.2"
+var version = "0.8.3"
 
 type stringList []string
 

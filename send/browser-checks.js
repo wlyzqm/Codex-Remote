@@ -229,3 +229,72 @@ window.runOverlayChecks = async function () {
   close('#requestsDialog');
   return {threadMenu:'contained', results:'named and scroll-contained', review:'native select and target sizes', requests:'named and scroll-contained'};
 };
+
+// Verify identity as well as pixels: restoring scroll or folds after replacing
+// the old nodes is not enough to preserve text selection and keyboard focus.
+window.runStreamingStabilityChecks = async function () {
+  const app = window.__crTest;
+  const timeline = document.querySelector('#timeline');
+  const frames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const notify = (event, data) => app.handleNotification(event, {threadId:'fixture', turnId:'turn', ...data});
+  await app.selectThread('fixture');
+  await frames();
+  app.state.selectedThread.turns[0].items.unshift(...Array.from({length:24}, (_, i) => ({
+    type:'agentMessage', id:'archive-'+i, text:'Archived message '+i,
+  })));
+  const path = 'fixture.txt';
+  const diff = [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, '@@ -1,200 +1,200 @@',
+    ...Array.from({length:200}, (_, i) => `-before ${i}\n+after ${i}`)].join('\n');
+  notify('turn/diff/updated', {diff});
+  await frames();
+  const inner = timeline.firstElementChild;
+  const previous = timeline.querySelector('[data-item-id="archive-1"]');
+  const active = timeline.querySelector('[data-item-id="message-54"]');
+  const file = timeline.querySelector('.review-diff-file');
+  const diffLine = file.querySelector('.review-diff-line');
+  const selectedText = previous.querySelector('.message-text p').firstChild;
+  const selection = getSelection();
+  const oldText = selectedText.textContent;
+  previous.scrollIntoView({block:'center'});
+  selection.setBaseAndExtent(selectedText, 0, selectedText, oldText.length);
+  const readingTop = timeline.scrollTop;
+  const delta = async () => {
+    notify('item/agentMessage/delta', {itemId:'message-54', delta:'\nstream continuation'});
+    await frames();
+  };
+  await delta();
+  check(selection.toString() === oldText && selection.anchorNode === selectedText, 'Streaming interrupted selection in an older message');
+  check(timeline.scrollTop === readingTop && previous.isConnected && timeline.firstElementChild === inner, 'Streaming replaced history or moved the reading position');
+  check(!active.isConnected && timeline.querySelector('[data-item-id="message-54"]').textContent.includes('stream continuation'), 'Live item did not update');
+  check(diffLine.isConnected && !file.open, 'A collapsed diff was replaced or opened');
+  selection.removeAllRanges();
+  const tool = file.closest('.execution-item');
+  tool.open = true;
+  file.open = true;
+  const summary = file.querySelector('summary');
+  summary.focus();
+  await frames();
+  const focusTop = timeline.scrollTop;
+  for (let i=0; i<12; i++) await delta();
+  check(document.activeElement === summary && file.open && tool.open && timeline.scrollTop === focusTop, 'Live stream lost focus, fold, or reading position');
+  // Exercise the complete path used for an updated turn snapshot too.
+  const snapshot = structuredClone(app.state.selectedThread.turns[0]);
+  snapshot.status = 'completed';
+  notify('turn/completed', {turn:snapshot});
+  await frames();
+  check(document.activeElement === summary && previous.isConnected && diffLine.isConnected, 'Turn completion discarded unchanged history');
+  summary.blur();
+  file.open = false;
+  tool.open = false;
+  timeline.scrollTop = timeline.scrollHeight;
+  await delta();
+  check(timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop < 2, 'Timeline stopped following the bottom');
+  notify('turn/diff/updated', {diff:diff.replace('after 0', 'changed patch body')});
+  await frames();
+  check(timeline.querySelector('.review-diff-lines').textContent.includes('changed patch body'), 'Diff update stayed cached');
+  await app.selectThread('fixture-long');
+  await frames();
+  check(!previous.isConnected && !timeline.textContent.includes('stream continuation'), 'Switched thread kept a timeline node from a different thread');
+  return {viewport:[innerWidth,innerHeight], selection:'preserved', keyboard:'focus and fold preserved', bottom:'follows', snapshot:'updates only changed rows', diff:'invalidated when content changes'};
+};

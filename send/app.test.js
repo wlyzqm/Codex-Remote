@@ -380,14 +380,29 @@ test("retired notification subscriptions are removed when the service worker act
  assert.equal(handlers.push, undefined); assert.equal(handlers.notificationclick, undefined);
 });
 
-test("timeline keeps reading position after full DOM replacement, including details interaction", () => {
- let top = 700;
- const timeline = { querySelectorAll: () => [], scrollHeight: 1800, clientHeight: 500, get scrollTop() { return top; }, set scrollTop(v) { top = v; }, set innerHTML(_) { top = 0; }, scrollTo({top:v}) { top = v; } };
- const {state,renderTimeline} = appInternals({"#timeline":timeline,"#jumpLatest":{}}, {requestAnimationFrame:fn=>fn()}, { currentAgentRootId:()=>"a",renderTurn:()=>"message" });
- state.selectedId="a";state.selectedThread={turns:[{items:[{}]}]};
- renderTimeline();assert.equal(top,700);
- state.timelineInteractionUntil=Date.now()+10000;top=1300;renderTimeline();assert.equal(top,1300);
- state.timelineInteractionUntil=0;top=1300;renderTimeline();assert.equal(top,1800);
+test("timeline keeps scroll for a reader and follows the bottom otherwise", () => {
+  let top = 700;
+  let focused = false;
+  const inner = { classList: { contains: () => true } };
+  const timeline = {
+    firstElementChild: inner, querySelector: () => null, querySelectorAll: () => [],
+    contains: () => focused, getBoundingClientRect: () => ({ top: 0 }),
+    scrollHeight: 1800, clientHeight: 500, get scrollTop() { return top; }, set scrollTop(v) { top = v; },
+    replaceChildren() { top = 0; }, scrollTo({ top: value }) { top = value; },
+  };
+  const { state, renderTimeline } = appInternals({ "#timeline": timeline, "#jumpLatest": {} }, {
+    document: { addEventListener() {}, activeElement: {}, querySelector: (id) => ({ "#timeline": timeline, "#jumpLatest": {} })[id], createElement: () => inner },
+    window: { getSelection: () => null },
+  }, { currentAgentRootId: () => "a", patchTimelineChildren() {} });
+  state.selectedId = "a";
+  state.selectedThread = { turns: [{ items: [] }] };
+  renderTimeline(); assert.equal(top, 700);
+  state.timelineInteractionUntil = Date.now() + 10000; top = 1300;
+  renderTimeline(); assert.equal(top, 1300);
+  state.timelineInteractionUntil = 0; focused = true;
+  renderTimeline(); assert.equal(top, 1300);
+  focused = false;
+  renderTimeline(); assert.equal(top, 1800);
 });
 
 
